@@ -171,6 +171,17 @@ credentials:
 VERTEX_API_KEY=... VERTEX_PROJECT_ID=... go test -tags livellm ./... -run Live -v
 ```
 
+Barge-in against the real vendors (`e2e_live_test.go`, tag `livee2e`): a real
+WebSocket client sends synthesized speech through ASR → LLM → TTS, then talks
+over the playback. Asserts `interrupted` arrives within 2 s, that no audio or
+`turnComplete` follows it, that the session answers the next utterance, and
+that a barge-in before the first audio abandons the turn silently.
+
+```bash
+BYTEPLUS_API_KEY=... VERTEX_API_KEY=... VERTEX_PROJECT_ID=... \
+  go test -tags livee2e -run LiveBargeIn -v -timeout 10m
+```
+
 ## Layout
 
 ```

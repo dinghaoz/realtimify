@@ -113,20 +113,36 @@ Connect to the same paths Gemini uses:
 /ws/google.ai.generativelanguage.v1beta1.GenerativeService/BidiGenerateContent # AI Studio
 ```
 
+### OpenAI-compatible shim
+
+`cmd/speech-shim` exposes the same BytePlus ASR/TTS as a plain HTTP façade
+(`POST /v1/audio/transcriptions`, `POST /v1/audio/speech`) so frameworks that
+only speak the OpenAI audio API can be pointed at this stack:
+
+```bash
+go run ./cmd/speech-shim -asr-key "$BYTEPLUS_API_KEY" -tts-key "$BYTEPLUS_API_KEY"
+```
+
 ### Measured latency
 
-Voice in → first audio out, one turn, `gemini-2.5-flash` + BytePlus Seed Speech
-from Singapore:
+Stages are reported with fixed names so numbers from different vendors and
+benchmarks stay comparable:
 
-| Stage | Time |
+| Stage | Measured (Singapore, `gemini-2.5-flash` + BytePlus Seed Speech) |
 |-------|------|
-| ASR final after `activityEnd` | ~0.2 s |
-| LLM first token | 1.2–1.5 s |
-| TTS first audio | ~0.4 s |
-| **First audio after the user stops talking** | **1.7–2.3 s** |
-| Full turn | 2.0–2.6 s |
+| `turn_decided` → `asr_final` | ~0.25 s |
+| `asr_final` → `llm_first` | 0.55–1.45 s (vendor jitter dominates) |
+| `llm_first` → `tts_ttfa` | ~0.5 s |
+| `turn_decided` → `first_audio` | 1.2–2.4 s, floor ~1.5 s |
+| `first_audio` → `turn_complete` | 0.3–0.6 s |
 
-The LLM dominates. Everything else already streams.
+The LLM dominates. Neither ASR finalization nor TTS start is the bottleneck:
+BytePlus' bidirectional TTS streams its first audio in 493–583 ms in our
+measurements, the same as the unidirectional HTTP endpoint, so the extra
+WebSocket session (~210 ms) buys nothing.
+
+`TestServerAddsNoDelayToFirstAudio` guards the server's own contribution, and
+`BenchmarkPipelineTurnToFirstAudio` keeps it in the tens of microseconds.
 
 ## Testing
 
@@ -137,6 +153,16 @@ go test -race ./...
 The suite covers the wire protocol, SAUC framing, TTS stream decoding, clause
 splitting, barge-in, tool round trips and option pass-through, all without
 network access.
+
+Two groups are worth knowing about:
+
+- **Golden trajectories** (`trajectory_test.go`) pin the entire ordered frame
+  stream of a session; audio payloads are stored as hashes. After an intentional
+  protocol change, regenerate with
+  `go test -run Golden -update-golden` and review the diff.
+- **Resilience** (`resilience_test.go`) covers a blocked engine being cancelled
+  by barge-in, a vendor error mid-turn leaving the session usable, and a
+  disconnect releasing the engine exactly once.
 
 Live vendor tests are behind a build tag and skip themselves without
 credentials:
@@ -156,5 +182,6 @@ pipeline.go        ASR → LLM → TTS turn loop
 llm.go             Gemini text LLM
 byteplus_asr.go    BytePlus Seed ASR 2.0 (SAUC binary framing)
 byteplus_tts.go    BytePlus Seed TTS 2.0
-cmd/voice-server
+cmd/voice-server   reference server (scripted / live engines)
+cmd/speech-shim    OpenAI-compatible /v1/audio/{transcriptions,speech} facade
 ```

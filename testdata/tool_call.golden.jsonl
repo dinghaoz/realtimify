@@ -1,0 +1,6 @@
+{"serverContent":{"inputTranscription":{"text":"订会议室"}}}
+{"toolCall":{"functionCalls":[{"args":{"hour":15},"id":"call-1","name":"book"}]}}
+{"serverContent":{"outputTranscription":{"text":"订好了。"}}}
+{"serverContent":{"modelTurn":{"parts":[{"inlineData":{"data":"sha256:8a846c8e01e75c3f","mimeType":"audio/pcm;rate=24000"}}],"role":"model"}}}
+{"usageMetadata":{"candidatesTokenCount":16,"candidatesTokensDetails":[{"modality":"AUDIO","tokenCount":12},{"modality":"TEXT","tokenCount":4}],"promptTokenCount":4,"promptTokensDetails":[{"modality":"AUDIO","tokenCount":0},{"modality":"TEXT","tokenCount":4}],"totalTokenCount":20}}
+{"serverContent":{"turnComplete":true}}

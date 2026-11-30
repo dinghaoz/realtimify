@@ -80,6 +80,11 @@ type GeminiLLM struct {
 
 const geminiDefaultBaseURL = "https://aiplatform.googleapis.com"
 
+// sharedLLMClient keeps the connection warm across turns. A fresh http.Client
+// per call forces a new TLS handshake against the global endpoint, which costs
+// a few hundred milliseconds — the exact latency a realtime turn cannot spare.
+var sharedLLMClient = &http.Client{Timeout: 60 * time.Second}
+
 // Stream implements TextLLM.
 func (g *GeminiLLM) Stream(ctx context.Context, req LLMRequest, onText func(string) error) (LLMResult, error) {
 	if g.APIKey == "" {
@@ -112,7 +117,7 @@ func (g *GeminiLLM) Stream(ctx context.Context, req LLMRequest, onText func(stri
 
 	client := g.HTTP
 	if client == nil {
-		client = &http.Client{Timeout: 60 * time.Second}
+		client = sharedLLMClient
 	}
 	resp, err := client.Do(httpReq)
 	if err != nil {

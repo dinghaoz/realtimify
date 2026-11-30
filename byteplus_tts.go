@@ -29,6 +29,10 @@ const (
 	bytePlusTTSFinishCode = 20000000
 )
 
+// sharedTTSClient keeps the TLS connection warm across clauses; a fresh client
+// per clause would handshake once per sentence of every reply.
+var sharedTTSClient = &http.Client{Timeout: 2 * time.Minute}
+
 // BytePlusTTS synthesizes text into 24 kHz PCM.
 type BytePlusTTS struct {
 	APIKey     string
@@ -112,7 +116,7 @@ func (t *BytePlusTTS) Speak(ctx context.Context, text string, opts TTSOptions, o
 
 	client := t.HTTP
 	if client == nil {
-		client = &http.Client{Timeout: 2 * time.Minute}
+		client = sharedTTSClient
 	}
 	resp, err := client.Do(req)
 	if err != nil {

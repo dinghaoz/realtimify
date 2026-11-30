@@ -1,0 +1,6 @@
+{"serverContent":{"inputTranscription":{"text":"你好"}}}
+{"serverContent":{"outputTranscription":{"text":"你好呀，"}}}
+{"serverContent":{"modelTurn":{"parts":[{"inlineData":{"data":"sha256:8a846c8e01e75c3f","mimeType":"audio/pcm;rate=24000"}}],"role":"model"}}}
+{"serverContent":{"modelTurn":{"parts":[{"inlineData":{"data":"sha256:7b213da36e5e2c1b","mimeType":"audio/pcm;rate=24000"}}],"role":"model"}}}
+{"usageMetadata":{"candidatesTokenCount":28,"candidatesTokensDetails":[{"modality":"AUDIO","tokenCount":24},{"modality":"TEXT","tokenCount":4}],"promptTokenCount":2,"promptTokensDetails":[{"modality":"AUDIO","tokenCount":0},{"modality":"TEXT","tokenCount":2}],"totalTokenCount":30}}
+{"serverContent":{"turnComplete":true}}

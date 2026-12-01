@@ -20,7 +20,15 @@ import (
 const (
 	bytePlusASRDefaultURL      = "wss://voice.ap-southeast-1.bytepluses.com/api/v3/sauc/bigmodel_async"
 	bytePlusASRDefaultResource = "volc.seedasr.sauc.duration"
+	// bytePlusASRWriteTimeout bounds one write: gorilla does not impose one and
+	// a peer that stops reading would otherwise hold the session mutex forever.
+	bytePlusASRWriteTimeout = 10 * time.Second
 )
+
+// bytePlusASRFinalTimeout bounds the wait for the vendor's definite frame.
+// Without it a silent utterance (or a vendor that stalls) blocks the session's
+// frame loop until the socket dies. A variable so tests can shorten it.
+var bytePlusASRFinalTimeout = 10 * time.Second
 
 // SAUC frame layout: one header byte, a message-type nibble plus flags, a
 // serialization nibble plus compression, one reserved byte — then optional
@@ -156,6 +164,7 @@ func (s *ASRSession) Push(ctx context.Context, pcm16k []byte) error {
 	if s.finished {
 		return nil
 	}
+	_ = s.conn.SetWriteDeadline(time.Now().Add(bytePlusASRWriteTimeout))
 	if err := s.conn.WriteMessage(websocket.BinaryMessage, saucFrame(saucTypeAudio, 0, 0, 0, pcm16k)); err != nil {
 		return fmt.Errorf("realtimify: byteplus asr push: %w", err)
 	}
@@ -169,6 +178,7 @@ func (s *ASRSession) Finish(ctx context.Context) (string, error) {
 	s.mu.Lock()
 	if !s.finished {
 		s.finished = true
+		_ = s.conn.SetWriteDeadline(time.Now().Add(bytePlusASRWriteTimeout))
 		if err := s.conn.WriteMessage(websocket.BinaryMessage, saucFrame(saucTypeAudio, saucFlagLast, 0, 0, nil)); err != nil {
 			s.mu.Unlock()
 			return s.LastText(), fmt.Errorf("realtimify: byteplus asr finish: %w", err)
@@ -188,6 +198,10 @@ func (s *ASRSession) Finish(ctx context.Context) (string, error) {
 		}
 		return s.LastText(), s.Err()
 	case <-ctx.Done():
+		return s.LastText(), nil
+	case <-time.After(bytePlusASRFinalTimeout):
+		// The definite frame never came. The newest partial is the best answer
+		// available, and waiting longer would wedge the session's frame loop.
 		return s.LastText(), nil
 	}
 }
@@ -238,7 +252,7 @@ func (s *ASRSession) readLoop(onPartial func(text string) error) {
 			return
 		}
 		if frame.messageType == saucTypeError {
-			s.setErr(fmt.Errorf("realtimify: byteplus asr: %s", frame.errorText()))
+			s.setErr(fmt.Errorf("realtimify: byteplus asr error %d: %s", frame.code, frame.errorText()))
 			return
 		}
 		if frame.messageType != saucTypeServer {
@@ -249,22 +263,23 @@ func (s *ASRSession) readLoop(onPartial func(text string) error) {
 			s.setErr(err)
 			return
 		}
-		if text == "" {
-			continue
-		}
-		s.lastTextMu.Lock()
-		changed := text != s.lastText
-		s.lastText = text
-		s.lastTextMu.Unlock()
-		if changed && !last && onPartial != nil {
-			if err := onPartial(text); err != nil {
-				s.setErr(err)
-				return
+		if text != "" {
+			s.lastTextMu.Lock()
+			changed := text != s.lastText
+			s.lastText = text
+			s.lastTextMu.Unlock()
+			if changed && !last && onPartial != nil {
+				if err := onPartial(text); err != nil {
+					s.setErr(err)
+					return
+				}
 			}
 		}
+		// A last frame with no text still ends the utterance; its payload is
+		// whatever the newest partial said.
 		if last {
 			select {
-			case s.finalCh <- text:
+			case s.finalCh <- s.LastText():
 			default:
 			}
 			return
@@ -292,6 +307,7 @@ func saucFrame(messageType, flags, serialization byte, seq uint32, payload []byt
 type saucServerFrame struct {
 	messageType byte
 	flags       byte
+	code        uint32
 	payload     []byte
 }
 
@@ -309,6 +325,21 @@ func parseSAUC(msg []byte) (saucServerFrame, error) {
 	}
 	// Generation and last flags share bits; only the low two bits ever carry a
 	// sequence, so the offset above is enough.
+	msgType := msg[1] >> 4
+	// Error frames carry the vendor's code before the payload length.
+	if msgType == saucTypeError {
+		if len(msg) < off+8 {
+			return saucServerFrame{}, fmt.Errorf("realtimify: truncated SAUC error frame")
+		}
+		code := binary.BigEndian.Uint32(msg[off:])
+		off += 4
+		size := int(binary.BigEndian.Uint32(msg[off : off+4]))
+		off += 4
+		if size < 0 || len(msg) < off+size {
+			return saucServerFrame{}, fmt.Errorf("realtimify: SAUC error payload length %d exceeds frame %d", size, len(msg))
+		}
+		return saucServerFrame{messageType: msgType, flags: flags, code: code, payload: msg[off : off+size]}, nil
+	}
 	if len(msg) < off+4 {
 		return saucServerFrame{}, fmt.Errorf("realtimify: truncated SAUC frame")
 	}
@@ -318,7 +349,7 @@ func parseSAUC(msg []byte) (saucServerFrame, error) {
 		return saucServerFrame{}, fmt.Errorf("realtimify: SAUC payload length %d exceeds frame %d", size, len(msg))
 	}
 	return saucServerFrame{
-		messageType: msg[1] >> 4,
+		messageType: msgType,
 		flags:       flags,
 		payload:     msg[off : off+size],
 	}, nil

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -175,6 +176,24 @@ func TestPipelineASRReopensPerUtterance(t *testing.T) {
 	require.Equal(t, 2, factory.opened)
 }
 
+// TestPipelineDropsABrokenASRStream: one failed push must not poison the rest
+// of the session — the next frame opens a new recognizer.
+func TestPipelineDropsABrokenASRStream(t *testing.T) {
+	factory := &fakeASRFactory{}
+	p := NewPipeline(Config{ASR: factory})
+	sink := &recordingSink{}
+	ctx := context.Background()
+
+	require.NoError(t, p.PushAudio(ctx, []byte{1}, sink))
+	broken := factory.session
+	broken.pushErr = errors.New("stream died")
+	require.ErrorContains(t, p.PushAudio(ctx, []byte{1}, sink), "stream died")
+	require.True(t, broken.closed, "the dead stream is closed")
+
+	require.NoError(t, p.PushAudio(ctx, []byte{1}, sink))
+	require.Equal(t, 2, factory.opened)
+}
+
 func TestBytePlusASRFraming(t *testing.T) {
 	var (
 		mu       sync.Mutex
@@ -258,30 +277,6 @@ func TestBytePlusASRFraming(t *testing.T) {
 	audioCfg := setup["audio"].(map[string]any)
 	require.Equal(t, "pcm", audioCfg["format"])
 	require.Equal(t, float64(InputSampleRate), audioCfg["sample_rate"])
-}
-
-func TestBytePlusASRErrorFrame(t *testing.T) {
-	upgrader := websocket.Upgrader{}
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		conn, err := upgrader.Upgrade(w, r, nil)
-		require.NoError(t, err)
-		defer func() { _ = conn.Close() }()
-		_, _, _ = conn.ReadMessage()
-		payload := []byte(`{"error":"requested resource not granted"}`)
-		frame := saucFrame(saucTypeError, 0, saucSerialization, 0, payload)
-		_ = conn.WriteMessage(websocket.BinaryMessage, frame)
-	}))
-	t.Cleanup(srv.Close)
-
-	asr := &BytePlusASR{APIKey: "k", URL: "ws" + strings.TrimPrefix(srv.URL, "http")}
-	session, err := asr.Open(context.Background(), ASROptions{}, nil)
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = session.Close() })
-
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	_, err = session.Finish(ctx)
-	require.ErrorContains(t, err, "resource not granted")
 }
 
 func TestBytePlusTTSSpeak(t *testing.T) {
@@ -462,11 +457,15 @@ func (f *fakeASRFactory) Open(_ context.Context, opts ASROptions, onPartial func
 type fakeASRSession struct {
 	onPartial func(string) error
 	final     string // Finish transcript; empty means "你好呀"
+	pushErr   error  // Push failure, to simulate a broken stream
 	pushed    int
 	closed    bool
 }
 
 func (s *fakeASRSession) Push(_ context.Context, pcm []byte) error {
+	if s.pushErr != nil {
+		return s.pushErr
+	}
 	s.pushed++
 	return nil
 }

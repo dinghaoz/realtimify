@@ -48,6 +48,10 @@ type VolcTTS struct {
 
 const volcTTSEndpoint = "wss://openspeech.bytedance.com/api/v3/tts/bidirection"
 
+// volcTTSIdleTimeout bounds how long one read may block. Speech streams never
+// pause this long; a silent socket means the vendor or the path is gone.
+const volcTTSIdleTimeout = 20 * time.Second
+
 // Volc protocol constants shared by the ASR and TTS clients.
 const (
 	volcMsgFullClient     = 0b0001
@@ -223,6 +227,18 @@ func (v *VolcTTS) Speak(ctx context.Context, text string, opts TTSOptions, onPCM
 		}
 	}()
 
+	// A session that ends early (barge-in, vendor error, write failure) leaves
+	// frames we never read on the shared connection. Reusing it would feed the
+	// next clause the previous session's events — a stale SessionFinish reads as
+	// "spoke nothing", so the reply goes silent. Only a clean finish keeps the
+	// connection warm; every other exit drops it and the next call reconnects.
+	finished := false
+	defer func() {
+		if !finished {
+			v.drop()
+		}
+	}()
+
 	sessionID := newUUID()
 	start, _ := json.Marshal(map[string]any{
 		"event": volcEventStartSession,
@@ -246,6 +262,9 @@ func (v *VolcTTS) Speak(ctx context.Context, text string, opts TTSOptions, onPCM
 	})
 	sent := false
 	for {
+		// A vendor that stops answering must not hold v.mu for the rest of the
+		// process; the barge-in goroutine only unblocks us on cancellation.
+		_ = conn.SetReadDeadline(time.Now().Add(volcTTSIdleTimeout))
 		_, data, err := conn.ReadMessage()
 		if err != nil {
 			v.drop()
@@ -258,6 +277,10 @@ func (v *VolcTTS) Speak(ctx context.Context, text string, opts TTSOptions, onPCM
 		if err != nil {
 			v.drop()
 			return err
+		}
+		if msg.sessionID != "" && msg.sessionID != sessionID {
+			// Frames of another session cannot describe ours.
+			continue
 		}
 		if os.Getenv("VOLC_TRACE") != "" {
 			fmt.Fprintf(os.Stderr, "frame type=%b flags=%b event=%d len=%d %s\n", msg.msgType, msg.flags, msg.event, len(msg.payload), string(msg.payload[:min(len(msg.payload), 300)]))
@@ -298,7 +321,10 @@ func (v *VolcTTS) Speak(ctx context.Context, text string, opts TTSOptions, onPCM
 			if os.Getenv("VOLC_TRACE") != "" {
 				fmt.Fprintf(os.Stderr, "volc tts session finish: %s\n", string(msg.payload))
 			}
+			finished = true
 			return nil
+		case volcEventSessionCancel:
+			return errors.New("realtimify: volcengine tts session was cancelled")
 		}
 	}
 }

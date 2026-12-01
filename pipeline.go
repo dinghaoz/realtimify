@@ -64,7 +64,19 @@ func (p *Pipeline) PushAudio(ctx context.Context, pcm16k []byte, sink Sink) erro
 	}
 	session := p.asr
 	p.asrMu.Unlock()
-	return session.Push(ctx, pcm16k)
+	if err := session.Push(ctx, pcm16k); err != nil {
+		// A stream that failed mid-utterance (vendor error, socket death) would
+		// fail every later push too; drop it so the next frame recognizes into a
+		// fresh stream instead of a dead one.
+		p.asrMu.Lock()
+		if p.asr == session {
+			p.asr = nil
+		}
+		p.asrMu.Unlock()
+		_ = session.Close()
+		return err
+	}
+	return nil
 }
 
 // CommitUserTurn ends the utterance and returns its final transcript.
@@ -138,11 +150,12 @@ func (p *Pipeline) Respond(ctx context.Context, userText string, sink Sink) erro
 	p.history = append(p.history, LLMMessage{Role: "user", Text: userText})
 	history := append([]LLMMessage(nil), p.history...)
 	tools := p.effectiveToolsLocked()
+	instruction := p.cfg.LLMOptions.SystemInstruction
 	p.mu.Unlock()
 
 	return p.generate(ctx, LLMRequest{
 		Model:             p.cfg.LLMOptions.Model,
-		SystemInstruction: p.cfg.LLMOptions.SystemInstruction,
+		SystemInstruction: instruction,
 		History:           history[:len(history)-1],
 		Prompt:            userText,
 		Tools:             tools,
@@ -157,13 +170,14 @@ func (p *Pipeline) SubmitToolResults(ctx context.Context, results []FunctionResp
 	p.history = append(p.history, LLMMessage{Role: "user", ToolResults: results})
 	history := append([]LLMMessage(nil), p.history...)
 	tools := p.effectiveToolsLocked()
+	instruction := p.cfg.LLMOptions.SystemInstruction
 	p.pending = nil
 	p.mu.Unlock()
 
 	// The function results are the last history entry; there is no new prompt.
 	return p.generate(ctx, LLMRequest{
 		Model:             p.cfg.LLMOptions.Model,
-		SystemInstruction: p.cfg.LLMOptions.SystemInstruction,
+		SystemInstruction: instruction,
 		History:           history,
 		Tools:             tools,
 		Temperature:       p.cfg.LLMOptions.Temperature,
@@ -176,6 +190,14 @@ func (p *Pipeline) UpdateTools(_ context.Context, tools []Tool) error {
 	p.mu.Lock()
 	p.tools = tools
 	p.toolsSet = true
+	p.mu.Unlock()
+	return nil
+}
+
+// UpdateSystemInstruction replaces the instruction used by later turns.
+func (p *Pipeline) UpdateSystemInstruction(_ context.Context, instruction string) error {
+	p.mu.Lock()
+	p.cfg.LLMOptions.SystemInstruction = instruction
 	p.mu.Unlock()
 	return nil
 }

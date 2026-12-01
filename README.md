@@ -207,6 +207,17 @@ BYTEPLUS_API_KEY=... VERTEX_API_KEY=... VERTEX_PROJECT_ID=... \
   go test -tags livee2e -run LiveBargeIn -v -timeout 10m
 ```
 
+The 豆包 (Volcengine) stack and any OpenAI-compatible model have their own
+probes (`volc_live_test.go`, tag `livee2e`): a barge-in must not poison the warm
+TTS connection for the next clause, a synthesized line read back through the
+ASR stream must return its transcript, and the OpenAI-compatible client must
+stream text plus usage. Each probe skips on missing credentials.
+
+```bash
+VOLC_APPID=... VOLC_ACCESS_TOKEN=... DEEPSEEK_API_KEY=... \
+  go test -tags livee2e -run 'Volc|OpenAICompatible' -v -timeout 5m
+```
+
 ## Layout
 
 ```

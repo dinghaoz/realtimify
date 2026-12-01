@@ -125,14 +125,7 @@ func main() {
 			},
 		}
 	}
-	defaultProvider := *provider
-	if _, ok := providers[defaultProvider]; !ok {
-		defaultProvider = ""
-		for id := range providers {
-			defaultProvider = id
-			break
-		}
-	}
+	defaultProvider := pickDefaultProvider(providers, *provider)
 	live := defaultProvider != ""
 	if !live {
 		logger.Warn("no provider configured; serving the scripted reply engine")
@@ -279,4 +272,20 @@ type providerDef struct {
 	id    string
 	label string
 	build func(systemInstruction string, tools []realtimify.Tool) realtimify.Config
+}
+
+// pickDefaultProvider decides which bundle a session gets when the page asks
+// for none. Map iteration order is randomized, so the fallback walks the same
+// fixed order /providers lists — otherwise the same deployment reports a
+// different default from one process start to the next.
+func pickDefaultProvider(providers map[string]providerDef, requested string) string {
+	if _, ok := providers[requested]; ok {
+		return requested
+	}
+	for _, id := range []string{"gemini", "doubao"} {
+		if _, ok := providers[id]; ok {
+			return id
+		}
+	}
+	return ""
 }

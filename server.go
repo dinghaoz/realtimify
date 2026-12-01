@@ -368,17 +368,33 @@ func (s *session) handleContextUpdate(cu *ContextUpdate) bool {
 		return false
 	}
 	engine := s.engineOrNil()
-	if engine == nil || cu.Tools == nil {
+	if engine == nil {
 		return true
 	}
-	if err := engine.UpdateTools(s.ctx, cu.Tools.Tools); err != nil {
-		if errors.Is(err, ErrToolUpdateUnsupported) {
-			s.log.Warn("tool update unsupported; session keeps its original tools")
-			return true
+	if cu.Tools != nil {
+		if err := engine.UpdateTools(s.ctx, cu.Tools.Tools); err != nil {
+			if errors.Is(err, ErrToolUpdateUnsupported) {
+				s.log.Warn("tool update unsupported; session keeps its original tools")
+			} else {
+				s.log.Warn("tool update", "err", err)
+				s.closeWith(websocket.CloseInternalServerErr, "tool update failed")
+				return false
+			}
 		}
-		s.log.Warn("tool update", "err", err)
-		s.closeWith(websocket.CloseInternalServerErr, "tool update failed")
-		return false
+	}
+	if cu.SystemInstruction != nil {
+		instruction := contentText([]Content{*cu.SystemInstruction})
+		if updater, ok := engine.(SystemInstructionUpdater); ok {
+			if err := updater.UpdateSystemInstruction(s.ctx, instruction); err != nil {
+				s.log.Warn("system instruction update", "err", err)
+				s.closeWith(websocket.CloseInternalServerErr, "context update failed")
+				return false
+			}
+		} else {
+			// Silently accepting this would leave the client believing the
+			// instruction changed for the rest of the session.
+			s.log.Warn("system instruction update unsupported; session keeps its instruction")
+		}
 	}
 	return true
 }
@@ -458,12 +474,26 @@ func (s *session) clearTurn(id uint64) {
 }
 
 func (s *session) send(ev ServerEvent) error {
+	return s.sendUnless(nil, ev)
+}
+
+// sendUnless writes one frame and, when a turn context is supplied, refuses to
+// write if that turn was cancelled. The check happens under the write lock: a
+// turn that passed its own liveness check and then waited for another writer
+// must not slip a frame in behind "interrupted" (a late audio frame would
+// restart playback).
+func (s *session) sendUnless(ctx context.Context, ev ServerEvent) error {
 	data, err := json.Marshal(ev)
 	if err != nil {
 		return err
 	}
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+	}
 	_ = s.conn.SetWriteDeadline(time.Now().Add(s.srv.writeTimeout()))
 	return s.conn.WriteMessage(websocket.TextMessage, data)
 }
@@ -497,45 +527,30 @@ type turnSink struct {
 	audioBytes int  // reply audio written for this turn
 }
 
-func (t *turnSink) alive(ctx context.Context) error { return ctx.Err() }
-
 func (t *turnSink) UserTranscription(ctx context.Context, text string, final bool) error {
-	if err := t.alive(ctx); err != nil {
-		return err
-	}
 	// The user's transcription is session-level, not playback, so it does not
-	// depend on turn identity.
-	return t.s.send(ServerEvent{ServerContent: &ServerContent{
+	// depend on turn identity. final is carried by the client's own utterance
+	// boundary; Gemini has no "final" bit on the frame.
+	return t.s.sendUnless(ctx, ServerEvent{ServerContent: &ServerContent{
 		InputTranscription: &Transcription{Text: text},
-		// final is carried by the client's own utterance boundary; Gemini has no
-		// "final" bit on the frame, so the last fragment simply completes it.
 	}})
 }
 
 // UserTranscriptionReplace renders a corrected recognition line in place.
 func (t *turnSink) UserTranscriptionReplace(ctx context.Context, text string) error {
-	if err := t.alive(ctx); err != nil {
-		return err
-	}
-	return t.s.send(ServerEvent{ServerContent: &ServerContent{
+	return t.s.sendUnless(ctx, ServerEvent{ServerContent: &ServerContent{
 		InputTranscription: &Transcription{Text: text, Replace: true},
 	}})
 }
 
 func (t *turnSink) AssistantTranscription(ctx context.Context, text string) error {
-	if err := t.alive(ctx); err != nil {
-		return err
-	}
-	return t.s.send(ServerEvent{ServerContent: &ServerContent{
+	return t.s.sendUnless(ctx, ServerEvent{ServerContent: &ServerContent{
 		OutputTranscription: &Transcription{Text: text},
 	}})
 }
 
 func (t *turnSink) Audio(ctx context.Context, pcm []byte) error {
-	if err := t.alive(ctx); err != nil {
-		return err
-	}
-	if err := t.s.send(ServerEvent{ServerContent: &ServerContent{
+	if err := t.s.sendUnless(ctx, ServerEvent{ServerContent: &ServerContent{
 		ModelTurn: NewAudioContent(pcm),
 	}}); err != nil {
 		return err
@@ -545,10 +560,7 @@ func (t *turnSink) Audio(ctx context.Context, pcm []byte) error {
 }
 
 func (t *turnSink) ToolCall(ctx context.Context, calls []FunctionCall) error {
-	if err := t.alive(ctx); err != nil {
-		return err
-	}
-	if err := t.s.send(ServerEvent{ToolCall: &ServerToolCall{FunctionCalls: calls}}); err != nil {
+	if err := t.s.sendUnless(ctx, ServerEvent{ToolCall: &ServerToolCall{FunctionCalls: calls}}); err != nil {
 		return err
 	}
 	// The model is not speaking while it waits for function results, so the
@@ -560,18 +572,12 @@ func (t *turnSink) ToolCall(ctx context.Context, calls []FunctionCall) error {
 }
 
 func (t *turnSink) Usage(ctx context.Context, usage UsageMetadata) error {
-	if err := t.alive(ctx); err != nil {
-		return err
-	}
-	return t.s.send(ServerEvent{UsageMetadata: &usage})
+	return t.s.sendUnless(ctx, ServerEvent{UsageMetadata: &usage})
 }
 
 func (t *turnSink) TurnComplete(ctx context.Context) error {
-	if err := t.alive(ctx); err != nil {
-		return err
-	}
 	t.done = true
-	if err := t.s.send(ServerEvent{ServerContent: &ServerContent{TurnComplete: true}}); err != nil {
+	if err := t.s.sendUnless(ctx, ServerEvent{ServerContent: &ServerContent{TurnComplete: true}}); err != nil {
 		return err
 	}
 	if t.id != 0 {

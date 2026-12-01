@@ -195,8 +195,12 @@ func (s *volcASRSession) Finish(ctx context.Context) (string, error) {
 		sendErr = errors.New("realtimify: volcengine asr finished with no audio")
 	}
 	s.mu.Unlock()
-	if s.err != nil {
-		return "", s.err
+	// The read loop writes err from its own goroutine; read it under the lock.
+	s.mu.Lock()
+	earlyErr := s.err
+	s.mu.Unlock()
+	if earlyErr != nil {
+		return "", earlyErr
 	}
 	if sendErr != nil && len(tail) == 0 {
 		return "", sendErr
@@ -276,11 +280,20 @@ func (s *volcASRSession) readLoop() {
 			changed := body.Result.Text != s.text
 			s.text = body.Result.Text
 			s.mu.Unlock()
-			if changed {
+			// The last frame is the final pass, not a hypothesis: reporting it
+			// here would bypass CommitUserTurn's guard against a final that
+			// truncates what the client already saw.
+			if changed && s.onPartial != nil && flags&volcFlagLastNoSeq == 0 {
 				tracef("asr partial %q", body.Result.Text)
-			}
-			if changed && s.onPartial != nil {
 				if err := s.onPartial(body.Result.Text); err != nil {
+					// The sink refused the text (dead client). Stop reading, but
+					// close the final gate so Finish is not left waiting.
+					s.mu.Lock()
+					if s.err == nil {
+						s.err = err
+					}
+					s.mu.Unlock()
+					s.markFinal()
 					return
 				}
 			}
@@ -325,7 +338,10 @@ func parseVolcASRResponse(b []byte) (msgType, flags byte, code uint32, payload [
 		rest = rest[4:]
 	}
 	switch msgType {
-	case volcMsgFullServer:
+	case volcMsgFullServer, volcMsgFullClient, volcMsgAudioOnlyReq, volcMsgAudioOnlyResp:
+		// Request and response frames share the envelope: size then payload.
+		// The server only reads responses, but tests and future tools decode
+		// the client side the same way.
 		if len(rest) < 4 {
 			return 0, 0, 0, nil, errors.New("realtimify: volc asr frame missing size")
 		}

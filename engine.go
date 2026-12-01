@@ -84,6 +84,14 @@ type Engine interface {
 // that need the swap should reconnect.
 var ErrToolUpdateUnsupported = errString("realtimify: tool update unsupported")
 
+// SystemInstructionUpdater is implemented by engines that can replace the
+// system instruction mid-session (BidiGenerateContentContextUpdate). An engine
+// that cannot simply leaves the method off; the server then logs the drop
+// instead of pretending the change took effect.
+type SystemInstructionUpdater interface {
+	UpdateSystemInstruction(ctx context.Context, instruction string) error
+}
+
 type errString string
 
 func (e errString) Error() string { return string(e) }

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"strings"
 	"sync"
+	"time"
 	"unicode/utf8"
 )
 
@@ -82,6 +83,16 @@ func (p *Pipeline) CommitUserTurn(ctx context.Context, sink Sink) (string, error
 	if err != nil && text == "" {
 		return "", err
 	}
+	// A recognizer's final pass may drop a leading fragment it already showed
+	// as a partial (Volcengine does this when the utterance opens hot). The
+	// caller already saw that text, so keep the fuller line rather than
+	// silently rewriting the turn to its tail.
+	p.asrMu.Lock()
+	previous := p.spoken
+	p.asrMu.Unlock()
+	if text == "" || (previous != "" && strings.HasSuffix(previous, text) && len(text) < len(previous)) {
+		text = previous
+	}
 	if text != "" {
 		if err := p.reportTranscript(ctx, sink, text); err != nil {
 			return "", err
@@ -108,8 +119,14 @@ func (p *Pipeline) reportTranscript(ctx context.Context, sink Sink, text string)
 		}
 		return sink.UserTranscription(ctx, delta, false)
 	}
+	// The recognizer revised a word it already reported; appending cannot
+	// express that, so replace the line. Sinks without the capability get the
+	// whole line through the normal channel.
 	p.spoken = text
 	p.asrMu.Unlock()
+	if replacer, ok := sink.(TranscriptReplacer); ok {
+		return replacer.UserTranscriptionReplace(ctx, text)
+	}
 	return sink.UserTranscription(ctx, text, false)
 }
 
@@ -201,9 +218,14 @@ func (p *Pipeline) generate(ctx context.Context, req LLMRequest, sink Sink) erro
 		if p.cfg.TTS == nil {
 			return nil
 		}
-		return p.cfg.TTS.Speak(ctx, clause, p.cfg.TTSOptions, func(pcm []byte) error {
+		started := time.Now()
+		var bytes int
+		err := p.cfg.TTS.Speak(ctx, clause, p.cfg.TTSOptions, func(pcm []byte) error {
+			bytes += len(pcm)
 			return sink.Audio(ctx, pcm)
 		})
+		tracef("speak %q bytes=%d err=%v in %s", clause, bytes, err, time.Since(started).Round(time.Millisecond))
+		return err
 	}
 
 	res, err := p.cfg.LLM.Stream(ctx, req, func(fragment string) error {

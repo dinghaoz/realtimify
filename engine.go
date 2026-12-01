@@ -25,8 +25,8 @@ const (
 // cancelled context means the turn was interrupted and the engine must stop
 // emitting.
 type Sink interface {
-	// UserTranscription reports the user's speech. final=false is a partial,
-	// final=true commits the utterance line.
+	// UserTranscription reports the user's speech as a fragment the client
+	// appends. final=false is a partial, final=true commits the utterance line.
 	UserTranscription(ctx context.Context, text string, final bool) error
 	// AssistantTranscription streams the assistant's words (what the TTS is
 	// speaking), in ordered fragments.
@@ -41,6 +41,15 @@ type Sink interface {
 	Usage(ctx context.Context, usage UsageMetadata) error
 	// TurnComplete closes the assistant turn.
 	TurnComplete(ctx context.Context) error
+}
+
+// TranscriptReplacer is a Sink that can show a corrected transcript line.
+// Recognition sometimes revises words it already reported ("今天天汽" →
+// "今天天气"); that cannot be expressed as an appended fragment. A sink that
+// implements this renders the whole line in place, and the pipeline falls back
+// to resending the whole line through UserTranscription otherwise.
+type TranscriptReplacer interface {
+	UserTranscriptionReplace(ctx context.Context, text string) error
 }
 
 // Engine is the speech/LLM backend behind the protocol. The server owns the

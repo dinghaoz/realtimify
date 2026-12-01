@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"github.com/dinghaoz/realtimify"
+	"github.com/dinghaoz/realtimify/web"
 )
 
 func main() {
@@ -49,6 +50,16 @@ func main() {
 		maxTokens   = flag.Int("max-tokens", 0, "LLM max output tokens (0 = provider default)")
 		clauseRunes = flag.Int("clause-runes", 40, "max runes per TTS clause before an early cut")
 		system      = flag.String("system", "你是一个实时语音助手。回答口语化、简短，最多两句话。", "fallback system instruction")
+
+		provider        = flag.String("provider", "gemini", "default backend bundle: gemini | doubao")
+		openaiKey       = flag.String("openai-key", os.Getenv("DEEPSEEK_API_KEY"), "OpenAI-compatible LLM key (DeepSeek / Ark)")
+		openaiURL       = flag.String("openai-url", os.Getenv("DEEPSEEK_URL"), "OpenAI-compatible base URL (empty = https://api.deepseek.com)")
+		openaiModel     = flag.String("openai-model", "deepseek-chat", "OpenAI-compatible model name")
+		volcAppID       = flag.String("volc-appid", os.Getenv("VOLC_APPID"), "Volcengine speech appid (豆包 ASR + TTS)")
+		volcToken       = flag.String("volc-token", os.Getenv("VOLC_ACCESS_TOKEN"), "Volcengine speech access token")
+		volcVoice       = flag.String("volc-voice", "zh_female_vv_uranus_bigtts", "Volcengine speaker (音色)")
+		volcTTSResource = flag.String("volc-tts-resource", "seed-tts-2.0", "Volcengine TTS resource id")
+		volcASRResource = flag.String("volc-asr-resource", "volc.seedasr.sauc.duration", "Volcengine ASR resource id")
 	)
 	flag.Parse()
 
@@ -67,10 +78,64 @@ func main() {
 	if *ttsKey == "" {
 		*ttsKey = *asrKey
 	}
-	live := *llmKey != "" && *asrKey != ""
-	if live && *llmProject == "" {
-		logger.Error("live pipeline needs -llm-project (or VERTEX_PROJECT_ID)")
+	if *llmKey != "" && *asrKey != "" && *llmProject == "" {
+		logger.Error("the gemini pipeline needs -llm-project (or VERTEX_PROJECT_ID)")
 		os.Exit(2)
+	}
+
+	providers := map[string]providerDef{}
+	if *llmKey != "" && *asrKey != "" && *llmProject != "" {
+		providers["gemini"] = providerDef{
+			id: "gemini", label: "Gemini",
+			build: func(instruction string, tools []realtimify.Tool) realtimify.Config {
+				return realtimify.Config{
+					ASR:        &realtimify.BytePlusASR{APIKey: *asrKey, Language: *asrLanguage},
+					LLM:        &realtimify.GeminiLLM{Project: *llmProject, Location: "global", APIKey: *llmKey, ThinkingBudget: new(int)},
+					TTS:        &realtimify.BytePlusTTS{APIKey: *ttsKey},
+					ASROptions: realtimify.ASROptions{Language: *asrLanguage},
+					TTSOptions: realtimify.TTSOptions{Voice: *voice, Language: *ttsLanguage, Model: *ttsModel},
+					LLMOptions: realtimify.LLMOptions{
+						Model: *llmModel, SystemInstruction: instruction,
+						Temperature: *temperature, MaxOutputTokens: *maxTokens,
+					},
+					Tools: tools, MaxClauseRunes: *clauseRunes,
+				}
+			},
+		}
+	}
+	if *volcAppID != "" && *volcToken != "" && *openaiKey != "" {
+		// 豆包语音 (ASR + TTS) with DeepSeek (or any OpenAI-compatible) text.
+		providers["doubao"] = providerDef{
+			id: "doubao", label: "豆包 + DeepSeek",
+			build: func(instruction string, tools []realtimify.Tool) realtimify.Config {
+				return realtimify.Config{
+					ASR: &realtimify.VolcASR{AppID: *volcAppID, AccessKey: *volcToken,
+						ResourceID: *volcASRResource, Language: *asrLanguage},
+					LLM: &realtimify.OpenAILLM{BaseURL: *openaiURL, APIKey: *openaiKey, Model: *openaiModel},
+					TTS: &realtimify.VolcTTS{AppID: *volcAppID, AccessKey: *volcToken,
+						ResourceID: *volcTTSResource, Voice: *volcVoice},
+					ASROptions: realtimify.ASROptions{Language: *asrLanguage},
+					TTSOptions: realtimify.TTSOptions{Voice: *volcVoice, SampleRate: 24000},
+					LLMOptions: realtimify.LLMOptions{
+						Model: *openaiModel, SystemInstruction: instruction,
+						Temperature: *temperature, MaxOutputTokens: *maxTokens,
+					},
+					Tools: tools, MaxClauseRunes: *clauseRunes,
+				}
+			},
+		}
+	}
+	defaultProvider := *provider
+	if _, ok := providers[defaultProvider]; !ok {
+		defaultProvider = ""
+		for id := range providers {
+			defaultProvider = id
+			break
+		}
+	}
+	live := defaultProvider != ""
+	if !live {
+		logger.Warn("no provider configured; serving the scripted reply engine")
 	}
 
 	srv := &realtimify.Server{
@@ -83,9 +148,20 @@ func main() {
 				setup.GenerationConfig.SpeechConfig.VoiceConfig.PrebuiltVoiceConfig != nil {
 				voiceName = setup.GenerationConfig.SpeechConfig.VoiceConfig.PrebuiltVoiceConfig.VoiceName
 			}
+			name := setup.Provider
+			if name == "" {
+				name = defaultProvider
+			}
+			chosen, ok := providers[name]
+			if !ok {
+				// A page that remembers a provider this deployment no longer has
+				// must still get a working session; the fallback is logged.
+				logger.Warn("unknown or unconfigured provider; using default", "requested", setup.Provider, "default", defaultProvider)
+				chosen, ok = providers[defaultProvider]
+			}
 			logger.Info("session setup", "model", setup.Model, "gemini_voice", voiceName,
-				"tools", len(setup.Tools), "live", live)
-			if !live {
+				"tools", len(setup.Tools), "provider", name, "live", ok)
+			if !ok {
 				return realtimify.NewScriptedEngine(script), nil
 			}
 
@@ -99,30 +175,7 @@ func main() {
 					instruction = text
 				}
 			}
-			asr := &realtimify.BytePlusASR{APIKey: *asrKey, Language: *asrLanguage}
-			// The model travels per request (LLMOptions.Model), so the provider
-			// keeps no model of its own here.
-			llm := &realtimify.GeminiLLM{
-				Project: *llmProject, Location: "global", APIKey: *llmKey,
-				// Realtime voice cannot absorb default thinking latency or cost.
-				ThinkingBudget: new(int),
-			}
-			tts := &realtimify.BytePlusTTS{APIKey: *ttsKey}
-			return realtimify.NewPipeline(realtimify.Config{
-				ASR:        asr,
-				LLM:        llm,
-				TTS:        tts,
-				ASROptions: realtimify.ASROptions{Language: *asrLanguage},
-				TTSOptions: realtimify.TTSOptions{Voice: *voice, Language: *ttsLanguage, Model: *ttsModel},
-				LLMOptions: realtimify.LLMOptions{
-					Model:             *llmModel,
-					SystemInstruction: instruction,
-					Temperature:       *temperature,
-					MaxOutputTokens:   *maxTokens,
-				},
-				Tools:          setup.Tools,
-				MaxClauseRunes: *clauseRunes,
-			}), nil
+			return realtimify.NewPipeline(chosen.build(instruction, setup.Tools)), nil
 		},
 	}
 
@@ -131,6 +184,36 @@ func main() {
 	mux.Handle("/ws/google.cloud.aiplatform.v1beta1.LlmBidiService/BidiGenerateContent", srv)
 	// AI Studio (generativelanguage) path.
 	mux.Handle("/ws/google.ai.generativelanguage.v1beta1.GenerativeService/BidiGenerateContent", srv)
+	// The browser test page: press to talk, stream PCM, play the reply. It
+	// defaults to the Vertex WebSocket path on the same origin.
+	mux.Handle("/", web.Handler())
+	// Which bundles this deployment can actually build; the page renders one
+	// chip per entry instead of guessing.
+	mux.HandleFunc("/providers", func(w http.ResponseWriter, r *http.Request) {
+		if !srv.Authorized(r) {
+			// The list itself is harmless, but gating it gives the page a way
+			// to check a password before asking for the microphone.
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusUnauthorized)
+			_, _ = w.Write([]byte(`{"error":"unauthorized"}`))
+			return
+		}
+		type entry struct {
+			ID    string `json:"id"`
+			Label string `json:"label"`
+		}
+		out := struct {
+			Default   string  `json:"default"`
+			Providers []entry `json:"providers"`
+		}{Default: defaultProvider}
+		for _, id := range []string{"gemini", "doubao"} {
+			if p, ok := providers[id]; ok {
+				out.Providers = append(out.Providers, entry{ID: p.id, Label: p.label})
+			}
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(out)
+	})
 	mux.HandleFunc("/healthz", func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte("ok\n"))
@@ -188,4 +271,12 @@ func loadScript(path, userText, reply string, audioMS, chunkMS, ttfbMS int, loop
 			AudioMS:        audioMS,
 		}},
 	}, nil
+}
+
+// providerDef is one selectable backend bundle. The page picks it by id in the
+// setup frame; the server builds a fresh pipeline per session.
+type providerDef struct {
+	id    string
+	label string
+	build func(systemInstruction string, tools []realtimify.Tool) realtimify.Config
 }

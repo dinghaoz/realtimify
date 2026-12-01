@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/gorilla/websocket"
 )
@@ -68,6 +69,10 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	s.newSession(conn).run()
 }
+
+// Authorized reports whether the request carries the session key. Deployments
+// that gate more than the socket (the providers list, the page) reuse it.
+func (s *Server) Authorized(r *http.Request) bool { return s.authorized(r) }
 
 func (s *Server) authorized(r *http.Request) bool {
 	if s.APIKey == "" {
@@ -309,11 +314,16 @@ func (s *session) commitUserTurn() {
 	text, err := engine.CommitUserTurn(s.ctx, &turnSink{s: s, id: 0})
 	if err != nil {
 		s.log.Warn("commit user turn", "err", err)
-		return
 	}
 	if strings.TrimSpace(text) == "" {
+		s.log.Info("user turn empty")
+		// Nothing was recognized (a cough, a barge-in the recognizer dropped).
+		// The client already ended its utterance and is waiting for the turn to
+		// finish; closing it here keeps it from sitting in "thinking" forever.
+		_ = s.send(ServerEvent{ServerContent: &ServerContent{TurnComplete: true}})
 		return
 	}
+	s.log.Info("user turn", "text", text, "chars", utf8.RuneCountInString(text))
 	s.startTurn(func(ctx context.Context, sink Sink) error {
 		return engine.Respond(ctx, text, sink)
 	})
@@ -405,11 +415,22 @@ func (s *session) startTurn(run func(context.Context, Sink) error) {
 	s.mu.Unlock()
 
 	go func() {
-		err := run(ctx, &turnSink{s: s, id: id})
-		cancel()
-		if err != nil && ctx.Err() == nil && !errors.Is(err, context.Canceled) {
+		sink := &turnSink{s: s, id: id}
+		started := time.Now()
+		err := run(ctx, sink)
+		cancelled := ctx.Err() != nil || errors.Is(err, context.Canceled)
+		s.log.Info("assistant turn", "ms", time.Since(started).Milliseconds(),
+			"audio_bytes", sink.audioBytes, "complete", sink.done,
+			"cancelled", cancelled, "err", err)
+		if err != nil && !cancelled {
 			s.log.Warn("assistant turn failed", "err", err)
+			// A turn that dies still ends. Without this the client keeps waiting
+			// for audio that will never come.
+			if !sink.done {
+				_ = sink.TurnComplete(ctx)
+			}
 		}
+		cancel()
 		s.clearTurn(id)
 	}()
 }
@@ -470,8 +491,10 @@ func (s *session) close() {
 // turnSink serializes one turn's output and refuses to write once the turn has
 // been cancelled (a late frame after "interrupted" would restart playback).
 type turnSink struct {
-	s  *session
-	id uint64
+	s          *session
+	id         uint64
+	done       bool // turnComplete already sent
+	audioBytes int  // reply audio written for this turn
 }
 
 func (t *turnSink) alive(ctx context.Context) error { return ctx.Err() }
@@ -489,6 +512,16 @@ func (t *turnSink) UserTranscription(ctx context.Context, text string, final boo
 	}})
 }
 
+// UserTranscriptionReplace renders a corrected recognition line in place.
+func (t *turnSink) UserTranscriptionReplace(ctx context.Context, text string) error {
+	if err := t.alive(ctx); err != nil {
+		return err
+	}
+	return t.s.send(ServerEvent{ServerContent: &ServerContent{
+		InputTranscription: &Transcription{Text: text, Replace: true},
+	}})
+}
+
 func (t *turnSink) AssistantTranscription(ctx context.Context, text string) error {
 	if err := t.alive(ctx); err != nil {
 		return err
@@ -502,9 +535,13 @@ func (t *turnSink) Audio(ctx context.Context, pcm []byte) error {
 	if err := t.alive(ctx); err != nil {
 		return err
 	}
-	return t.s.send(ServerEvent{ServerContent: &ServerContent{
+	if err := t.s.send(ServerEvent{ServerContent: &ServerContent{
 		ModelTurn: NewAudioContent(pcm),
-	}})
+	}}); err != nil {
+		return err
+	}
+	t.audioBytes += len(pcm)
+	return nil
 }
 
 func (t *turnSink) ToolCall(ctx context.Context, calls []FunctionCall) error {
@@ -533,6 +570,7 @@ func (t *turnSink) TurnComplete(ctx context.Context) error {
 	if err := t.alive(ctx); err != nil {
 		return err
 	}
+	t.done = true
 	if err := t.s.send(ServerEvent{ServerContent: &ServerContent{TurnComplete: true}}); err != nil {
 		return err
 	}

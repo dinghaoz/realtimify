@@ -1,0 +1,826 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<link rel="icon" href="data:,">
+<title>realtimify · 实时语音通话</title>
+<style>
+  :root { color-scheme: dark; }
+  * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+  html, body { height: 100%; }
+  body {
+    margin: 0; display: flex; flex-direction: column;
+    background: radial-gradient(circle at 50% 12%, #141a2a 0%, #0a0c12 60%);
+    color: #e7e9ee; font: 15px/1.55 -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif;
+    overflow: hidden; touch-action: manipulation;
+  }
+  header { padding: 18px 20px 6px; text-align: center; }
+  h1 { font-size: 14px; font-weight: 500; margin: 0; letter-spacing: .08em; color: #6b7387; text-transform: uppercase; }
+  .status { margin-top: 8px; font-size: 13px; color: #8b93a7; min-height: 20px; }
+  .dot { display: inline-block; width: 7px; height: 7px; border-radius: 50%; background: #4b5265; margin-right: 6px; vertical-align: 1px; }
+  .dot.live { background: #34d399; }
+  .dot.busy { background: #60a5fa; animation: pulse 1.1s ease-in-out infinite; }
+  .dot.err { background: #f87171; }
+  @keyframes pulse { 0%,100% { opacity: 1; } 50% { opacity: .35; } }
+
+  main { flex: 1; display: flex; flex-direction: column; min-height: 0; }
+  .log { flex: 1; overflow-y: auto; padding: 8px 18px; display: flex; flex-direction: column; gap: 10px; }
+  .msg { padding: 9px 13px; border-radius: 16px; max-width: 86%; white-space: pre-wrap; word-break: break-word; font-size: 15px; }
+  .user { align-self: flex-end; background: #1d4ed8; color: #fff; }
+  .assistant { align-self: flex-start; background: #171b25; border: 1px solid #232838; }
+  .sys { align-self: center; font-size: 12px; color: #6b7387; padding: 2px; }
+
+  footer { padding: 12px 0 calc(24px + env(safe-area-inset-bottom)); display: flex; flex-direction: column; align-items: center; gap: 10px; }
+  .call {
+    width: 92px; height: 92px; border-radius: 50%; border: 0; cursor: pointer;
+    background: linear-gradient(180deg, #22c55e, #16a34a); color: #fff;
+    font-size: 26px; display: flex; align-items: center; justify-content: center;
+    box-shadow: 0 10px 30px rgba(34,197,94,.28); transition: transform .08s ease, background .2s ease, box-shadow .2s ease;
+  }
+  .call:active { transform: scale(.96); }
+  .call.hangup { background: linear-gradient(180deg, #ef4444, #dc2626); box-shadow: 0 10px 30px rgba(239,68,68,.28); }
+  .call:disabled { opacity: .55; box-shadow: none; }
+  .call svg { width: 38px; height: 38px; }
+  .hint { font-size: 12px; color: #6b7387; text-align: center; padding: 0 24px; min-height: 18px; }
+  .interrupt {
+    border: 1px solid #2f3648; background: #171b25; color: #cfd5e3; border-radius: 999px;
+    padding: 8px 20px; font-size: 13px; cursor: pointer;
+  }
+  .interrupt:active { background: #232838; }
+  .providers { margin: 10px auto 0; display: flex; gap: 8px; justify-content: center; flex-wrap: wrap; }
+  .providers button {
+    border: 1px solid #2f3648; background: #12151d; color: #8b93a7; border-radius: 999px;
+    padding: 6px 14px; font-size: 12px; cursor: pointer; -webkit-appearance: none;
+  }
+  .providers button[aria-pressed="true"] { border-color: #3b82f6; color: #e7e9ee; background: #1a2333; }
+  .providers button:disabled { opacity: .5; }
+  .gate {
+    position: fixed; inset: 0; display: flex; align-items: center; justify-content: center;
+    background: rgba(9, 11, 16, .92); z-index: 10; padding: 24px;
+  }
+  .gate[hidden] { display: none; }
+  .gate-card {
+    width: min(340px, 100%); background: #12151d; border: 1px solid #2f3648;
+    border-radius: 16px; padding: 22px; display: flex; flex-direction: column; gap: 12px;
+  }
+  .gate-card h2 { font-size: 16px; margin: 0; }
+  .gate-card p { margin: 0; color: #8b93a7; font-size: 13px; }
+  .gate-card input {
+    background: #0d1017; border: 1px solid #2f3648; border-radius: 10px;
+    padding: 12px 14px; color: #e7e9ee; font-size: 16px; -webkit-appearance: none;
+  }
+  .gate-card input:focus { outline: none; border-color: #3b82f6; }
+  .gate-card button {
+    background: #3b82f6; border: 0; border-radius: 10px; color: #fff;
+    padding: 12px; font-size: 15px; cursor: pointer; -webkit-appearance: none;
+  }
+  .gate-card button:disabled { opacity: .6; }
+  .gate-card .err { color: #f87171; font-size: 13px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>realtimify</h1>
+  <div class="status"><span id="dot" class="dot"></span><span id="status">未连接</span></div>
+  <div class="providers" id="providers" hidden></div>
+</header>
+
+<main>
+  <div class="log" id="log"></div>
+</main>
+
+<footer>
+  <button class="call" id="call" aria-label="开始通话">
+    <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M6.6 10.8a15.1 15.1 0 0 0 6.6 6.6l2.2-2.2a1 1 0 0 1 1-.25 11.4 11.4 0 0 0 3.6.57 1 1 0 0 1 1 1V20a1 1 0 0 1-1 1A17 17 0 0 1 3 4a1 1 0 0 1 1-1h3.5a1 1 0 0 1 1 1 11.4 11.4 0 0 0 .57 3.6 1 1 0 0 1-.25 1z"/></svg>
+  </button>
+  <button class="interrupt" id="interrupt" hidden>打断</button>
+  <div class="hint" id="hint">点击开始通话</div>
+</footer>
+
+<div class="gate" id="gate" hidden>
+  <form class="gate-card" id="gate-form">
+    <h2>需要密码</h2>
+    <p id="gate-msg">输入访问密码后开始通话</p>
+    <input id="gate-input" type="password" autocomplete="current-password"
+           placeholder="访问密码" aria-label="访问密码">
+    <button type="submit" id="gate-submit">进入</button>
+  </form>
+</div>
+
+<script>
+(() => {
+  const log = document.getElementById('log');
+  const callBtn = document.getElementById('call');
+  const statusEl = document.getElementById('status');
+  const dot = document.getElementById('dot');
+  const hint = document.getElementById('hint');
+  const interruptBtn = document.getElementById('interrupt');
+  const providersEl = document.getElementById('providers');
+
+  const params = new URLSearchParams(location.search);
+  // The page may be mounted under a path (e.g. /voice/), so derive the
+  // WebSocket endpoint from where the page itself was served.
+  const basePath = location.pathname.replace(/[^/]*$/, '');
+  const wsUrl = params.get('ws') ||
+    (location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host + basePath +
+      'ws/google.cloud.aiplatform.v1beta1.LlmBidiService/BidiGenerateContent';
+  // The access password. A ?key= link stores it once; after that the page
+  // asks for it and keeps it in this browser only.
+  let accessKey = params.get('key') || localStorage.getItem('realtimify.key') || '';
+  if (params.get('key')) {
+    localStorage.setItem('realtimify.key', params.get('key'));
+    // Drop the key from the address bar so a screenshot or a shared history
+    // entry does not hand out the password.
+    params.delete('key');
+    const qs = params.toString();
+    history.replaceState(null, '', location.pathname + (qs ? '?' + qs : '') + location.hash);
+  }
+  const gateEl = document.getElementById('gate');
+  const gateForm = document.getElementById('gate-form');
+  const gateInput = document.getElementById('gate-input');
+  const gateMsg = document.getElementById('gate-msg');
+  const gateSubmit = document.getElementById('gate-submit');
+
+  // The server gates /providers with the same key, so a successful fetch is
+  // the password check (no separate auth endpoint to leak).
+  async function keyWorks(key) {
+    try {
+      const resp = await fetch(basePath + 'providers?key=' + encodeURIComponent(key), { cache: 'no-store' });
+      return resp.ok;
+    } catch { return false; }
+  }
+  function showGate(message) {
+    gateMsg.textContent = message || '输入访问密码后开始通话';
+    gateMsg.className = message ? 'err' : '';
+    gateEl.hidden = false;
+    setTimeout(() => gateInput.focus(), 50);
+  }
+  async function unlock() {
+    // A deployment started without -api-key is open; do not demand a password
+    // that nothing would check.
+    try {
+      const open = await fetch(basePath + 'providers', { cache: 'no-store' });
+      if (open.ok) { gateEl.hidden = true; return true; }
+    } catch { /* fall through to the password */ }
+    const had = accessKey;
+    if (had && await keyWorks(had)) { gateEl.hidden = true; return true; }
+    accessKey = '';
+    localStorage.removeItem('realtimify.key');
+    showGate(had ? '密码不对' : '');
+    return false;
+  }
+  gateForm.addEventListener('submit', async e => {
+    e.preventDefault();
+    const key = gateInput.value.trim();
+    if (!key) return;
+    gateSubmit.disabled = true;
+    if (await keyWorks(key)) {
+      accessKey = key;
+      localStorage.setItem('realtimify.key', key);
+      gateEl.hidden = true;
+      gateInput.value = '';
+      loadProviders();
+    } else {
+      showGate('密码不对');
+      gateInput.select();
+    }
+    gateSubmit.disabled = false;
+  });
+
+  // `?debug=1` shows a small event log in the page; handy when tuning the
+  // voice-activity thresholds on a phone.
+  const debug = params.get('debug') === '1';
+  let dbgEl = null;
+  function dbg(msg) {
+    if (!debug) return;
+    if (!dbgEl) {
+      dbgEl = document.createElement('pre');
+      dbgEl.style.cssText = 'position:fixed;left:6px;right:6px;bottom:132px;max-height:32vh;overflow:auto;' +
+        'font:10px/1.35 ui-monospace,SFMono-Regular,monospace;color:#9aa4b8;background:rgba(0,0,0,.74);' +
+        'padding:6px 8px;border-radius:8px;z-index:9;margin:0;';
+      document.body.appendChild(dbgEl);
+    }
+    dbgEl.textContent += new Date().toISOString().slice(14, 23) + ' ' + msg + '\n';
+    dbgEl.scrollTop = dbgEl.scrollHeight;
+  }
+
+  // ---- UI helpers -------------------------------------------------------
+  function setStatus(text, cls) {
+    statusEl.textContent = text;
+    dot.className = 'dot ' + (cls || '');
+  }
+  function addMessage(kind, text) {
+    const el = document.createElement('div');
+    el.className = 'msg ' + kind;
+    el.textContent = text;
+    log.appendChild(el);
+    log.scrollTop = log.scrollHeight;
+    return el;
+  }
+  function clearLog() { log.replaceChildren(); }
+  const bubbles = { user: null, assistant: null };
+  function appendTranscript(kind, text) {
+    let el = bubbles[kind];
+    if (!el) {
+      el = addMessage(kind, '');
+      bubbles[kind] = el;
+      el.textContent = text;
+      log.scrollTop = log.scrollHeight;
+      return;
+    }
+    const cur = el.textContent;
+    if (kind !== 'user') {
+      el.textContent = cur + text;      // assistant fragments are deltas
+    } else if (cur && text.startsWith(cur)) {
+      el.textContent = text;            // recognition resent the corrected line
+    } else {
+      // Recognition fragments are deltas. Length says nothing about which
+      // kind this is ("，今天" is longer than "你好"), so appending is the only
+      // rule that never drops the head of what the caller already saw.
+      el.textContent = cur + text;
+    }
+    log.scrollTop = log.scrollHeight;
+  }
+  // showTranscript sets a transcript line whose text replaces what the
+  // recognizer reported before (a corrected word cannot be appended).
+  function showTranscript(kind, text) {
+    let el = bubbles[kind];
+    if (!el) {
+      el = addMessage(kind, '');
+      bubbles[kind] = el;
+    }
+    el.textContent = text;
+    log.scrollTop = log.scrollHeight;
+  }
+  function endTranscript(kind) {
+    const el = bubbles[kind];
+    if (el) el.dataset.done = '1';
+    bubbles[kind] = null;
+  }
+
+  // ---- playback ---------------------------------------------------------
+  // The reply is played by one continuous player node draining a PCM queue,
+  // not by scheduling a buffer per server chunk: the stream then never gaps,
+  // and a gap (or a stop/start at a chunk boundary mid-waveform) is exactly
+  // the "tick tick tick" a listener hears over a speaker.
+  let outCtx = null, outDest = null, outEl = null, player = null;
+  let pcmQueue = [], qHead = 0, qOffset = 0;
+  let resPhase = 0, resLast = 0;   // 24 kHz → context-rate conversion state
+  let underruns = 0;               // '?debug=1' meter: queue starved mid-reply
+  let playing = false;
+  let endTimer = 0;                // queue empty this long ends the reply
+  let startTimer = 0;              // short cushion before the first word
+  let replySamples = 0, replyStartAt = 0;   // '?debug=1' stream-rate readout
+  const FADE = 256;                // ~5 ms ramp at every silence boundary
+  const CUSHION_MS = 300;          // buffer held back before speaking
+  function ensureOutput() {
+    if (!outCtx) outCtx = new AudioContext();
+    if (outCtx.state === 'suspended') outCtx.resume();
+    // Playback goes through a <audio> element, not straight to the audio
+    // graph's destination: on iOS the echo canceller only has a reference for
+    // media playback, so this is what lets the microphone "hear" only the
+    // caller instead of the assistant's own voice.
+    if (!outDest) {
+      outDest = outCtx.createMediaStreamDestination();
+      outEl = new Audio();
+      outEl.autoplay = true;
+      outEl.setAttribute('playsinline', '');
+      outEl.srcObject = outDest.stream;
+      outEl.play().catch(() => {});
+      // iOS pauses an <audio> element (or suspends its AudioContext) when the
+      // page is backgrounded for a moment. The PCM queue keeps draining into
+      // a suspended graph, so the reply goes silent without any error — pull
+      // both back up instead of losing the rest of the answer.
+      outEl.addEventListener('pause', () => { if (inCall && playing) outEl.play().catch(() => {}); });
+      outCtx.addEventListener('statechange', () => {
+        if (inCall && outCtx.state === 'suspended') outCtx.resume().catch(() => {});
+      });
+    }
+    if (!player) {
+      let wasSilent = true;
+      player = outCtx.createScriptProcessor(2048, 0, 1);
+      player.onaudioprocess = e => {
+        const out = e.outputBuffer.getChannelData(0);
+        if (!playing) {
+          out.fill(0);
+          wasSilent = true;
+          return;
+        }
+        let i = 0;
+        while (i < out.length && qHead < pcmQueue.length) {
+          const head = pcmQueue[qHead];
+          const n = Math.min(head.length - qOffset, out.length - i);
+          out.set(head.subarray(qOffset, qOffset + n), i);
+          i += n;
+          qOffset += n;
+          if (qOffset >= head.length) { qHead++; qOffset = 0; }
+        }
+        const starved = i < out.length;
+        if (starved) {
+          out.fill(0, i);
+          underruns++;
+        }
+        // Ramp across every silence boundary. The vendor streams a reply in
+        // bursts, so the queue runs dry between them; jumping from a sample
+        // to zero and back is what the listener hears as a tick in the
+        // speaker.
+        if (i > 0 && wasSilent) {
+          for (let k = 0; k < FADE && k < i; k++) out[k] *= k / FADE;
+        }
+        if (starved && i > 0) {
+          for (let k = 0; k < FADE && k < i; k++) out[i - 1 - k] *= k / FADE;
+        }
+        wasSilent = i === 0;
+        if (qHead > 64) { pcmQueue = pcmQueue.slice(qHead); qHead = 0; }
+        // Treat the queue running dry as the end of the reply only once it
+        // stays dry, or a gap in generation would cut the reply short.
+        if (qHead < pcmQueue.length) {
+          if (endTimer) { clearTimeout(endTimer); endTimer = 0; }
+        } else if (!endTimer) {
+          endTimer = setTimeout(finishReply, 400);
+        }
+      };
+      player.connect(outDest);
+    }
+    return outCtx;
+  }
+  function startReply() {
+    startTimer = 0;
+    if (!inCall || pcmQueue.length === 0) return;
+    playing = true;
+    playbackStartedAt = performance.now();
+    interruptBtn.hidden = false;
+  }
+  function finishReply() {
+    endTimer = 0;
+    if (!playing || qHead < pcmQueue.length) return;
+    pcmQueue = []; qHead = 0;
+    playing = false;
+    if (debug) dbg('reply audio ' + (replySamples / outCtx.sampleRate).toFixed(2) +
+        's arrived over ' + ((performance.now() - replyStartAt) / 1000).toFixed(2) + 's');
+    interruptBtn.hidden = true;
+    endTranscript('assistant');
+    if (inCall && !turnOpen) setStatus('正在听…', 'live');
+  }
+  function stopPlayback() {
+    pcmQueue = []; qHead = 0; qOffset = 0;
+    if (endTimer) { clearTimeout(endTimer); endTimer = 0; }
+    if (startTimer) { clearTimeout(startTimer); startTimer = 0; }
+    playing = false;
+    interruptBtn.hidden = true;
+  }
+  function playPcm(base64) {
+    const ctx = ensureOutput();
+    let bytes;
+    try { bytes = Uint8Array.from(atob(base64), c => c.charCodeAt(0)); }
+    catch { return; }
+    const pcm = new Int16Array(bytes.buffer, bytes.byteOffset, bytes.byteLength / 2);
+    if (pcm.length === 0) return;
+    // 24 kHz → the context's rate with linear interpolation, carrying the
+    // fractional position across chunks so no seam appears between them.
+    const step = 24000 / ctx.sampleRate;
+    const out = new Float32Array(Math.ceil(pcm.length / step) + 2);
+    let n = 0;
+    while (resPhase < pcm.length) {
+      const i = Math.floor(resPhase);
+      const frac = resPhase - i;
+      const a = i === 0 ? resLast : pcm[i - 1] / 32768;
+      const b = pcm[i] / 32768;
+      out[n++] = a + (b - a) * frac;
+      resPhase += step;
+    }
+    resPhase -= pcm.length;
+    resLast = pcm[pcm.length - 1] / 32768;
+    pcmQueue.push(out.subarray(0, n));
+    if (endTimer) { clearTimeout(endTimer); endTimer = 0; }
+    if (!playing && !startTimer) {          // first chunk of this reply
+      replySamples = 0;
+      replyStartAt = performance.now();
+    }
+    replySamples += n;
+    if (!playing && !startTimer) startTimer = setTimeout(startReply, CUSHION_MS);
+  }
+
+  // ---- provider choice --------------------------------------------------
+  // The server reports which backend bundles it can build; the page offers one
+  // chip per bundle and remembers the pick. The id travels in the setup frame
+  // (a field Gemini ignores, so a real Google client is unaffected).
+  let providerId = localStorage.getItem('realtimify.provider') || '';
+  let providerLabel = '';
+  async function loadProviders() {
+    try {
+      const resp = await fetch(basePath + 'providers?key=' + encodeURIComponent(accessKey), { cache: 'no-store' });
+      if (resp.status === 401) { accessKey = ''; showGate('密码不对'); return; }
+      if (!resp.ok) return;
+      const data = await resp.json();
+      const list = data.providers || [];
+      if (list.length === 0) return;
+      providerLabel = (list.find(p => p.id === providerId) || list.find(p => p.id === data.default) || list[0]).label;
+      if (!list.some(p => p.id === providerId)) providerId = data.default || list[0].id;
+      providersEl.replaceChildren(...list.map(p => {
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.textContent = p.label;
+        btn.dataset.id = p.id;
+        btn.setAttribute('aria-pressed', String(p.id === providerId));
+        btn.disabled = inCall;
+        btn.onclick = () => {
+          if (inCall) return;
+          providerId = p.id;
+          providerLabel = p.label;
+          localStorage.setItem('realtimify.provider', providerId);
+          for (const other of providersEl.children) other.setAttribute('aria-pressed', String(other.dataset.id === providerId));
+          setStatus('未连接 · ' + providerLabel, '');
+        };
+        return btn;
+      }));
+      providersEl.hidden = list.length < 2;
+    } catch { /* the page still works with the server default */ }
+  }
+  function setProviderEnabled(enabled) {
+    for (const btn of providersEl.children) btn.disabled = !enabled;
+  }
+
+  // ---- websocket --------------------------------------------------------
+  let ws = null;
+  let ready = false;
+  let inCall = false;
+  const pendingSend = [];
+  function connect() {
+    return new Promise((resolve, reject) => {
+      const target = wsUrl + (wsUrl.includes('?') ? '&' : '?') + 'key=' + encodeURIComponent(accessKey);
+      let settled = false;
+      ws = new WebSocket(target);
+      ws.onopen = () => {
+        setStatus('握手中…', 'busy');
+        ws.send(JSON.stringify({ setup: {
+          model: 'models/gemini-2.5-flash-live',
+          generationConfig: { responseModalities: ['AUDIO'] },
+          inputAudioTranscription: {},
+          outputAudioTranscription: {},
+          provider: providerId || undefined,
+        }}));
+      };
+      ws.onmessage = ev => {
+        let msg;
+        try { msg = JSON.parse(ev.data); } catch { return; }
+        if (msg.setupComplete) {
+          ready = true;
+          dbg('setup complete');
+          for (const frame of pendingSend.splice(0)) ws.send(frame);
+          if (!settled) { settled = true; resolve(); }
+          return;
+        }
+        const sc = msg.serverContent;
+        if (sc) {
+          clearTimeout(waitTimer);
+          if (sc.inputTranscription && sc.inputTranscription.text) {
+            if (sc.inputTranscription.replace) showTranscript('user', sc.inputTranscription.text);
+            else appendTranscript('user', sc.inputTranscription.text);
+          }
+          if (sc.outputTranscription && sc.outputTranscription.text) appendTranscript('assistant', sc.outputTranscription.text);
+          if (sc.modelTurn && sc.modelTurn.parts) {
+            setStatus('对方说话中', 'busy');
+            for (const part of sc.modelTurn.parts) {
+              if (part.inlineData && part.inlineData.data) playPcm(part.inlineData.data);
+              if (part.text) appendTranscript('assistant', part.text);
+            }
+          }
+          if (sc.interrupted) {
+            stopPlayback();
+            endTranscript('assistant');
+            setStatus('正在听…', 'live');
+            dbg('interrupted (server)');
+          }
+          if (sc.turnComplete) {
+            endTranscript('assistant');
+            clearTimeout(waitTimer);
+            if (inCall) setStatus('正在听…', 'live');
+          }
+          return;
+        }
+      };
+      ws.onclose = () => {
+        const wasInCall = inCall;
+        ready = false; inCall = false;
+        stopMic();
+        releaseAudio();
+        callBtn.classList.remove('hangup');
+        callBtn.disabled = false;
+        hint.textContent = '点击重新通话';
+        setStatus(wasInCall ? '连接已断开' : '已挂断', 'err');
+        if (!settled) { settled = true; reject(new Error('socket closed before setup')); }
+      };
+      ws.onerror = () => {
+        if (!settled) setStatus('连接失败', 'err');
+      };
+    });
+  }
+  function send(obj) {
+    const frame = JSON.stringify(obj);
+    if (ws && ws.readyState === WebSocket.OPEN && ready) ws.send(frame);
+    else pendingSend.push(frame);
+  }
+
+  // ---- microphone + voice activity --------------------------------------
+  // Hands-free: the caller just talks. We stream only while they speak and
+  // bracket a turn with activityStart/activityEnd. While the assistant is
+  // audible the interruption bar is much higher (and learned from how much
+  // of our own audio leaks back in), so a phone speaker does not cut the
+  // reply short by itself.
+  let inCtx = null, micStream = null, processor = null;
+  let turnOpen = false;          // activityStart sent, activityEnd not yet
+  let noiseFloor = 0.004;        // room noise, learned only while idle
+  let echoRms = 0;               // our own playback leaking into the mic
+  let voicedFrames = 0;
+  let loudFrames = 0;
+  let silentFrames = 0;
+  let muteUntil = 0;             // brief hold-off after a turn closes
+  let waitTimer = 0;             // gives up on a reply that never arrives
+  let lastMeter = 0;             // throttles the ?debug=1 level readout
+  let playbackStartedAt = 0;     // opening of the current reply
+  const FRAME_SAMPLES = 320;     // 20 ms at 16 kHz
+  const WARM_FRAMES = 400;       // 8 s of speech kept while the call connects
+  const ONSET_FRAMES = 3;        // 60 ms of speech opens a turn
+  const BARGE_FRAMES = 12;       // 240 ms of speech over the echo interrupts
+  const HANGOVER_FRAMES = 80;    // 1.6 s of silence closes the turn
+  const QUIET_RMS = 0.008;       // below this a speaking caller has paused
+
+  let warm = [];                 // frames captured while the call is connecting
+  let pending = [];              // float samples awaiting downsample
+  let frameScratch = [];         // 16 kHz samples not yet a full frame
+  let frameBuf = [];             // int16 samples of the current output frame
+  let preBuf = [];               // recent speech frames, replayed at turn open
+  const PRE_FRAMES = 30;         // 600 ms of lead-in kept for the recognizer
+
+  function downsampleTo16k(samples, rate) {
+    for (let i = 0; i < samples.length; i++) pending.push(samples[i]);
+    if (rate === 16000) {
+      const out = pending; pending = []; return out;
+    }
+    const step = rate / 16000;
+    const out = [];
+    let pos = 0;
+    while (pos + step <= pending.length) {
+      const end = pos + step;
+      let sum = 0, n = 0;
+      for (let i = Math.floor(pos); i < Math.floor(end); i++) { sum += pending[i]; n++; }
+      out.push(sum / Math.max(1, n));
+      pos = end;
+    }
+    pending = pending.slice(Math.floor(pos));
+    return out;
+  }
+  function int16ToBase64(view) {
+    const bytes = new Uint8Array(view.buffer);
+    let bin = '';
+    for (let i = 0; i < bytes.length; i += 0x8000) {
+      bin += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
+    }
+    return btoa(bin);
+  }
+
+  function armWait() {
+    clearTimeout(waitTimer);
+    waitTimer = setTimeout(() => {
+      if (!inCall) return;
+      dbg('no reply within 10 s; back to listening');
+      setStatus('正在听…', 'live');
+    }, 10000);
+  }
+
+  function streamFrame(samples16k) {
+    for (const v of samples16k) {
+      frameBuf.push(Math.max(-1, Math.min(1, v)) * 32767 | 0);
+      if (frameBuf.length >= FRAME_SAMPLES) {
+        const pcm = new Int16Array(frameBuf.splice(0, FRAME_SAMPLES));
+        send({ realtimeInput: { mediaChunks: [{
+          mimeType: 'audio/pcm;rate=16000',
+          data: int16ToBase64(pcm),
+        }]}});
+      }
+    }
+  }
+
+  function openTurn(reason) {
+    if (turnOpen) return;
+    turnOpen = true;
+    voicedFrames = 0; silentFrames = 0; loudFrames = 0;
+    bubbles.user = null;           // a new utterance gets its own bubble
+    // A new utterance always starts a fresh reply bubble, including one that
+    // cut the previous answer short.
+    endTranscript('assistant');
+    // Speaking over the assistant is a barge-in: stop our playback right
+    // away; the server answers with `interrupted` and cancels the turn.
+    if (playing) stopPlayback();
+    setStatus('正在听…', 'live');
+    send({ realtimeInput: { activityStart: {} } });
+    // Hand over the speech that opened the turn. The gate needs a few hundred
+    // milliseconds to be sure it is the caller and not the speaker, and
+    // dropping that lead-in is what makes an interrupting sentence arrive
+    // truncated or not at all.
+    for (const f of preBuf) streamFrame(f);
+    preBuf = [];
+    dbg('turn open (' + reason + ')');
+  }
+  function closeTurn() {
+    if (!turnOpen) return;
+    turnOpen = false;
+    frameBuf = [];
+    setStatus('思考中…', 'busy');
+    armWait();
+    send({ realtimeInput: { activityEnd: {} } });
+    // Do not let room noise immediately reopen a turn and cancel the reply
+    // that is about to start; a real barge-in still waits for the assistant.
+    muteUntil = performance.now() + 300;
+    dbg('turn close (silence)');
+  }
+
+  function onFrame(samples16k) {
+    // Energy of the 20 ms frame decides speech vs silence.
+    let sum = 0;
+    for (let i = 0; i < samples16k.length; i++) sum += samples16k[i] * samples16k[i];
+    const rms = Math.sqrt(sum / Math.max(1, samples16k.length));
+    const assistantAudible = playing;
+
+    if (!assistantAudible && !turnOpen) {
+      noiseFloor = noiseFloor * 0.97 + rms * 0.03;
+      echoRms *= 0.9;
+    }
+
+    if (!turnOpen && assistantAudible) {
+      // The first 300 ms of a reply calibrate what the speaker leaks into the
+      // microphone; nobody is interrupted that early anyway.
+      if (performance.now() - playbackStartedAt < 300) {
+        echoRms = Math.max(echoRms * 0.8, rms * 0.8);
+        voicedFrames = 0;
+        loudFrames = 0;
+        preBuf = [];
+        return;
+      }
+      // Interrupting needs speech that stands out from the echo: a bit louder
+      // than the speaker's own sound for 240 ms, or unmistakably loud. The
+      // echo reference tracks peaks, and is never updated from a candidate
+      // frame (that would let the gate chase the caller's voice).
+      const bargeGate = Math.max(0.03, echoRms * 1.15);
+      if (rms > bargeGate) {
+        voicedFrames++;
+        loudFrames = rms > 0.18 ? loudFrames + 1 : 0;
+        preBuf.push(samples16k);
+        if (preBuf.length > PRE_FRAMES) preBuf.shift();
+      } else {
+        voicedFrames = 0;
+        loudFrames = 0;
+        echoRms = Math.max(echoRms * 0.9, rms);
+        preBuf = [];
+      }
+      if (debug && performance.now() - lastMeter > 500) {
+        lastMeter = performance.now();
+        dbg('mic ' + rms.toFixed(3) + ' echo ' + echoRms.toFixed(3) +
+            ' gate ' + bargeGate.toFixed(3) + ' cand ' + voicedFrames +
+            ' under ' + underruns);
+      }
+      if (voicedFrames >= BARGE_FRAMES || loudFrames >= 4) openTurn('barge-in');
+      return;
+    }
+    if (!turnOpen) {
+      if (!assistantAudible && performance.now() < muteUntil) { preBuf = []; return; }
+      const onsetGate = Math.max(0.014, Math.max(noiseFloor, 0.003) * 4);
+      voicedFrames = rms > onsetGate ? voicedFrames + 1 : 0;
+      if (voicedFrames > 0) {
+        preBuf.push(samples16k);
+        if (preBuf.length > PRE_FRAMES) preBuf.shift();
+      } else {
+        preBuf = [];
+      }
+      if (voicedFrames < ONSET_FRAMES) return;
+      openTurn('speech');            // which streams the backlog, this frame
+      return;
+    }
+    // Inside a turn: hysteresis keeps short dips from ending the turn early.
+    const quiet = rms < Math.max(QUIET_RMS, noiseFloor * 2.5);
+    silentFrames = quiet ? silentFrames + 1 : 0;
+    streamFrame(samples16k);
+    if (silentFrames >= HANGOVER_FRAMES) closeTurn();
+  }
+
+  async function startMic() {
+    ensureOutput();                       // the call tap unlocks audio output
+    if (!inCtx) inCtx = new AudioContext();
+    if (inCtx.state === 'suspended') await inCtx.resume();
+    micStream = await navigator.mediaDevices.getUserMedia({
+      audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true, autoGainControl: true },
+    });
+    const src = inCtx.createMediaStreamSource(micStream);
+    processor = inCtx.createScriptProcessor(1024, 1, 1);
+    processor.onaudioprocess = e => {
+      const got = downsampleTo16k(e.inputBuffer.getChannelData(0), inCtx.sampleRate);
+      for (const v of got) frameScratch.push(v);
+      while (frameScratch.length >= FRAME_SAMPLES) {
+        const frame = frameScratch.splice(0, FRAME_SAMPLES);
+        if (inCall) { onFrame(frame); continue; }
+        // The microphone is opened before the socket so the greeting the
+        // caller says while the call connects is not lost; hold those frames
+        // and feed them once setup completes.
+        warm.push(frame);
+        if (warm.length > WARM_FRAMES) warm.shift();
+      }
+    };
+    src.connect(processor);
+    // A ScriptProcessor only runs while its output reaches the destination,
+    // but its output is a copy of the microphone. Routing that through a muted
+    // gain node keeps it running without playing the caller back into the
+    // room, which would feed back against the assistant's voice.
+    const sink = inCtx.createGain();
+    sink.gain.value = 0;
+    processor.connect(sink);
+    sink.connect(inCtx.destination);
+  }
+  function stopMic() {
+    turnOpen = false;
+    if (processor) { processor.disconnect(); processor.onaudioprocess = null; processor = null; }
+    if (micStream) { micStream.getTracks().forEach(t => t.stop()); micStream = null; }
+    pending = []; frameScratch = []; frameBuf = []; preBuf = [];
+    voicedFrames = 0; silentFrames = 0;
+  }
+  function releaseAudio() {
+    stopPlayback();
+    if (player) { try { player.disconnect(); } catch {} player.onaudioprocess = null; player = null; }
+    if (outEl) {
+      try { outEl.pause(); outEl.srcObject = null; } catch {}
+      outEl = null;
+    }
+    outDest = null;
+    for (const ctx of [inCtx, outCtx]) {
+      if (ctx && ctx.state !== 'closed') { try { ctx.close(); } catch {} }
+    }
+    inCtx = null; outCtx = null;
+  }
+
+  // ---- call control -----------------------------------------------------
+  let starting = false;
+  async function startCall() {
+    if (starting || inCall) return;
+    starting = true;
+    callBtn.disabled = true;
+    clearLog();
+    setStatus('连接中…', 'busy');
+    hint.textContent = '连接后直接说话，对方说完你再开口';
+    try {
+      // Capture starts before the handshake: the caller usually greets as soon
+      // as they tap the button, and connecting takes about a second.
+      await startMic();
+      await connect();
+      inCall = true;
+      setProviderEnabled(false);
+      callBtn.classList.add('hangup');
+      callBtn.disabled = false;
+      callBtn.setAttribute('aria-label', '挂断');
+      hint.textContent = '直接说话即可；对方说话时开口或点「打断」都能停下他';
+      setStatus('正在听…', 'live');
+      const held = warm;
+      warm = [];
+      for (const frame of held) onFrame(frame);
+    } catch (e) {
+      setStatus('连接失败：' + (e && e.message ? e.message : e), 'err');
+      hint.textContent = '点击重试';
+      callBtn.disabled = false;
+      callBtn.classList.remove('hangup');
+      warm = [];
+      stopMic();
+      if (ws) { try { ws.close(); } catch {} }
+    } finally {
+      starting = false;
+    }
+  }
+  function endCall() {
+    if (turnOpen) closeTurn();
+    inCall = false;
+    warm = [];
+    setProviderEnabled(true);
+    stopMic();
+    releaseAudio();
+    if (ws) { try { ws.close(); } catch {} }
+    ws = null; ready = false;
+    callBtn.classList.remove('hangup');
+    callBtn.disabled = false;
+    callBtn.setAttribute('aria-label', '开始通话');
+    hint.textContent = '点击重新通话';
+    setStatus('已挂断');
+  }
+  callBtn.addEventListener('click', () => { inCall ? endCall() : startCall(); });
+  interruptBtn.addEventListener('click', () => { if (playing) openTurn('button'); });
+
+  setStatus('未连接');
+  unlock().then(ok => {
+    if (!ok) return;
+    return loadProviders().then(() => {
+      if (!inCall) setStatus('未连接' + (providerLabel ? ' · ' + providerLabel : ''));
+    });
+  });
+})();
+</script>
+</body>
+</html>

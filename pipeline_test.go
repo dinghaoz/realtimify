@@ -461,6 +461,7 @@ func (f *fakeASRFactory) Open(_ context.Context, opts ASROptions, onPartial func
 
 type fakeASRSession struct {
 	onPartial func(string) error
+	final     string // Finish transcript; empty means "你好呀"
 	pushed    int
 	closed    bool
 }
@@ -470,7 +471,12 @@ func (s *fakeASRSession) Push(_ context.Context, pcm []byte) error {
 	return nil
 }
 
-func (s *fakeASRSession) Finish(context.Context) (string, error) { return "你好呀", nil }
+func (s *fakeASRSession) Finish(context.Context) (string, error) {
+	if s.final != "" {
+		return s.final, nil
+	}
+	return "你好呀", nil
+}
 
 func (s *fakeASRSession) Close() error {
 	s.closed = true

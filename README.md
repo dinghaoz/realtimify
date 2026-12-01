@@ -80,7 +80,10 @@ The turn loop is provider-agnostic:
   replayed to the model as history;
 - `activityStart` during playback emits `interrupted` and stops synthesis;
 - running ASR transcripts are reported as `inputTranscription` deltas while the
-  user is still speaking.
+  user is still speaking. A recognizer that revises an earlier word sends the
+  whole line with `replace: true` (a realtimify extension; the Live API's
+  transcription frame only has `text`), because a correction cannot be
+  expressed as a fragment to append.
 
 ## Running the reference server
 
@@ -105,6 +108,28 @@ go run ./cmd/voice-server \
 Every knob has a flag: `-voice` (音色), `-asr-language`, `-tts-language`,
 `-tts-model`, `-llm-model`, `-temperature`, `-max-tokens`, `-clause-runes`,
 `-system`. None of them are logged; keys travel in headers only.
+
+### Provider bundles
+
+A deployment can hold more than one speech stack. Each configured bundle is
+reported by `GET /providers`, and the browser page renders one chip per entry;
+the chosen id travels in the setup frame's `provider` field (an extra field a
+real Gemini client simply ignores).
+
+| id | ASR / TTS | text |
+|----|-----------|------|
+| `gemini` | BytePlus Seed Speech | Gemini via Vertex |
+| `doubao` | Volcengine 豆包 (sauc streaming ASR + bidirection TTS) | DeepSeek (any OpenAI-compatible endpoint) |
+
+```bash
+go run ./cmd/voice-server -api-key devkey -provider doubao \
+  -volc-appid "$VOLC_APPID" -volc-token "$VOLC_ACCESS_TOKEN" \
+  -openai-key "$DEEPSEEK_API_KEY" -openai-model deepseek-chat
+```
+
+`-api-key` also gates `/providers`, which is what lets the page check a
+password before it asks for the microphone. A `?key=` link fills the password
+in once and is then stripped from the address bar.
 
 Connect to the same paths Gemini uses:
 

@@ -37,6 +37,11 @@ type Setup struct {
 	OutputAudioTranscription *TranscriptionConfig     `json:"outputAudioTranscription,omitempty"`
 	SessionResumption        *SessionResumptionConfig `json:"sessionResumption,omitempty"`
 	ContextWindowCompression json.RawMessage          `json:"contextWindowCompression,omitempty"`
+
+	// Provider is not part of the Gemini protocol: the browser test page sets
+	// it to pick which backend bundle answers the session. Unknown to Gemini
+	// itself, so a real Google client never sends it.
+	Provider string `json:"provider,omitempty"`
 }
 
 // GenerationConfig carries the response modality and voice selection.
@@ -191,6 +196,10 @@ type ServerContent struct {
 // Transcription is the next fragment of an utterance, not the running total.
 type Transcription struct {
 	Text string `json:"text,omitempty"`
+	// Replace is a realtimify extension (the Live API only has text): this
+	// frame carries the whole line after a recognition correction, not a
+	// fragment to append. A client that ignores it still sees the text.
+	Replace bool `json:"replace,omitempty"`
 }
 
 // ServerToolCall is the top-level tool-call frame. Live tool calls are NOT

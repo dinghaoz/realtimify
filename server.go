@@ -288,9 +288,10 @@ func (s *session) handleRealtimeInput(in *RealtimeInput) bool {
 			return false
 		}
 		if err := engine.PushAudio(s.ctx, pcm, &turnSink{s: s, id: 0}); err != nil {
+			// A vendor hiccup must not end the conversation: the pipeline drops
+			// the broken stream and the next frame opens a new one. Worst case
+			// the utterance commits empty, which the caller already handles.
 			s.log.Warn("push audio", "err", err)
-			s.closeWith(websocket.CloseInternalServerErr, "audio pipeline failed")
-			return false
 		}
 	}
 

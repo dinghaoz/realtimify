@@ -228,6 +228,7 @@ func (p *Pipeline) generate(ctx context.Context, req LLMRequest, sink Sink) erro
 		return errors.New("realtimify: pipeline has no LLM configured")
 	}
 	var buffered sentenceBuffer
+	var spoken strings.Builder
 
 	speak := func(clause string) error {
 		clause = strings.TrimSpace(clause)
@@ -237,6 +238,7 @@ func (p *Pipeline) generate(ctx context.Context, req LLMRequest, sink Sink) erro
 		if err := sink.AssistantTranscription(ctx, clause); err != nil {
 			return err
 		}
+		spoken.WriteString(clause)
 		if p.cfg.TTS == nil {
 			return nil
 		}
@@ -260,24 +262,30 @@ func (p *Pipeline) generate(ctx context.Context, req LLMRequest, sink Sink) erro
 	})
 	if err != nil {
 		if ctx.Err() != nil {
+			// A barged-in turn still has to be recorded. Without it the next
+			// request carries two consecutive user messages, and the model
+			// answers the abandoned one first — the caller hears the sentence
+			// it just interrupted again, and its real question comes a minute
+			// later.
+			p.recordAssistant(spoken.String(), nil)
 			return ctx.Err()
 		}
 		return err
 	}
 	if rest := buffered.flush(); rest != "" {
 		if err := speak(rest); err != nil {
+			if ctx.Err() != nil {
+				p.recordAssistant(spoken.String(), nil)
+				return ctx.Err()
+			}
 			return err
 		}
 	}
 
 	// Record the assistant's words as history. With tool calls the text is
 	// usually empty and the calls themselves are the model turn.
+	p.recordAssistant(res.Text, res.ToolCalls)
 	p.mu.Lock()
-	p.history = append(p.history, LLMMessage{
-		Role:      "assistant",
-		Text:      res.Text,
-		ToolCalls: res.ToolCalls,
-	})
 	p.pending = res.ToolCalls
 	p.mu.Unlock()
 
@@ -288,6 +296,18 @@ func (p *Pipeline) generate(ctx context.Context, req LLMRequest, sink Sink) erro
 		return err
 	}
 	return sink.TurnComplete(ctx)
+}
+
+// recordAssistant appends the assistant side of a turn. An empty reply is not
+// recorded: nothing was said, so the user's message stays the newest one and
+// the model answers it along with the next.
+func (p *Pipeline) recordAssistant(text string, calls []FunctionCall) {
+	if text == "" && len(calls) == 0 {
+		return
+	}
+	p.mu.Lock()
+	p.history = append(p.history, LLMMessage{Role: "assistant", Text: text, ToolCalls: calls})
+	p.mu.Unlock()
 }
 
 // sentenceBuffer turns a token stream into clauses that are worth a TTS call.

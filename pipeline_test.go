@@ -355,6 +355,81 @@ func TestBytePlusTTSErrorChunk(t *testing.T) {
 	require.ErrorContains(t, err, "quota exceeded")
 }
 
+// interruptibleLLM streams one clause and then blocks until its context dies,
+// like a reply that is talked over.
+type interruptibleLLM struct {
+	block   bool
+	first   string
+	next    []string
+	spoken  chan struct{}
+	lastReq LLMRequest
+}
+
+func (l *interruptibleLLM) Stream(ctx context.Context, req LLMRequest, onText func(string) error) (LLMResult, error) {
+	l.lastReq = req
+	if err := ctx.Err(); err != nil {
+		return LLMResult{}, err
+	}
+	if l.block {
+		if err := onText(l.first); err != nil {
+			return LLMResult{}, err
+		}
+		close(l.spoken)
+		<-ctx.Done()
+		return LLMResult{}, ctx.Err()
+	}
+	for _, fragment := range l.next {
+		if err := onText(fragment); err != nil {
+			return LLMResult{}, err
+		}
+	}
+	return LLMResult{Text: strings.Join(l.next, ""), Usage: UsageMetadata{TotalTokenCount: 1}}, nil
+}
+
+// TestPipelineRecordsABargedInTurn: a cancelled turn still belongs to the
+// conversation. Dropping it leaves two consecutive user messages in the next
+// request, and the model answers the abandoned question before the new one —
+// the caller hears the sentence it just interrupted, and its own answer comes
+// a minute later.
+func TestPipelineRecordsABargedInTurn(t *testing.T) {
+	llm := &interruptibleLLM{block: true, first: "北京的冬天很冷，", spoken: make(chan struct{}), next: []string{"今天是星期三。"}}
+	p := NewPipeline(Config{LLM: llm})
+	sink := &recordingSink{}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	go func() {
+		<-llm.spoken
+		cancel()
+	}()
+	require.ErrorIs(t, p.Respond(ctx, "介绍一下北京的冬天", sink), context.Canceled)
+	require.Equal(t, []string{"北京的冬天很冷，"}, sink.assistantText)
+
+	require.Len(t, p.history, 2, "the interrupted reply stays in the conversation")
+	require.Equal(t, LLMMessage{Role: "assistant", Text: "北京的冬天很冷，"}, p.history[1])
+
+	llm.block = false
+	require.NoError(t, p.Respond(context.Background(), "今天星期几？", sink))
+	require.Equal(t, []LLMMessage{
+		{Role: "user", Text: "介绍一下北京的冬天"},
+		{Role: "assistant", Text: "北京的冬天很冷，"},
+	}, llm.lastReq.History, "the model must see that the previous question was answered")
+	require.Equal(t, "今天星期几？", llm.lastReq.Prompt)
+}
+
+// TestPipelineDropsABargedInTurnThatSaidNothing: an interruption before any
+// clause leaves only the user's message, so the model answers it with the next
+// question instead of twice.
+func TestPipelineDropsABargedInTurnThatSaidNothing(t *testing.T) {
+	llm := &interruptibleLLM{block: true, first: "北京的冬天很冷，", spoken: make(chan struct{})}
+	p := NewPipeline(Config{LLM: llm})
+	sink := &recordingSink{}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	require.ErrorIs(t, p.Respond(ctx, "介绍一下北京的冬天", sink), context.Canceled)
+	require.Len(t, p.history, 1, "nothing was said, so there is no assistant turn")
+}
+
 // --- fakes ---
 
 type recordingSink struct {

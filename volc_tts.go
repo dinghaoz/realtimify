@@ -347,7 +347,7 @@ func (v *VolcTTS) dial(ctx context.Context) (*websocket.Conn, error) {
 	header.Set("X-Api-Resource-Id", resource)
 	header.Set("X-Api-Connect-Id", newUUID())
 
-	conn, resp, err := websocket.DefaultDialer.DialContext(ctx, endpoint, header)
+	conn, resp, err := newVendorDialer().DialContext(ctx, endpoint, header)
 	if err != nil {
 		detail := ""
 		if resp != nil {

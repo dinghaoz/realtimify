@@ -92,7 +92,7 @@ func (b *BytePlusASR) Open(ctx context.Context, opts ASROptions, onPartial func(
 	}
 	dialer := b.Dialer
 	if dialer == nil {
-		dialer = websocket.DefaultDialer
+		dialer = newVendorDialer()
 	}
 	headers := http.Header{
 		"X-Api-Key":         {b.APIKey},

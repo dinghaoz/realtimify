@@ -167,6 +167,7 @@ func (p *Pipeline) Respond(ctx context.Context, userText string, sink Sink) erro
 // SubmitToolResults resumes the turn after the client ran its functions.
 func (p *Pipeline) SubmitToolResults(ctx context.Context, results []FunctionResponse, sink Sink) error {
 	p.mu.Lock()
+	results = fillToolResultIDs(results, p.pending)
 	p.history = append(p.history, LLMMessage{Role: "user", ToolResults: results})
 	history := append([]LLMMessage(nil), p.history...)
 	tools := p.effectiveToolsLocked()
@@ -183,6 +184,40 @@ func (p *Pipeline) SubmitToolResults(ctx context.Context, results []FunctionResp
 		Temperature:       p.cfg.LLMOptions.Temperature,
 		MaxOutputTokens:   p.cfg.LLMOptions.MaxOutputTokens,
 	}, sink)
+}
+
+// fillToolResultIDs gives each result without an id the id of the pending call
+// it answers. Gemini clients are not required to echo the call id, while an
+// OpenAI-compatible backend rejects a tool message that has no tool_call_id —
+// so without this every function turn through those backends fails.
+func fillToolResultIDs(results []FunctionResponse, pending []FunctionCall) []FunctionResponse {
+	if len(pending) == 0 {
+		return results
+	}
+	missing := false
+	for _, result := range results {
+		if result.ID == "" {
+			missing = true
+			break
+		}
+	}
+	if !missing {
+		return results
+	}
+	filled := make([]FunctionResponse, len(results))
+	copy(filled, results)
+	for i := range filled {
+		if filled[i].ID != "" {
+			continue
+		}
+		for _, call := range pending {
+			if call.Name == filled[i].Name {
+				filled[i].ID = call.ID
+				break
+			}
+		}
+	}
+	return filled
 }
 
 // UpdateTools swaps the function set for later turns.

@@ -241,8 +241,14 @@ func readOpenAISSE(body io.Reader, onText func(string) error) (LLMResult, error)
 			continue
 		}
 		payload := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
-		if payload == "" || payload == "[DONE]" {
+		if payload == "" {
 			continue
+		}
+		if payload == "[DONE]" {
+			// The sentinel ends the stream. Waiting for EOF instead would block
+			// the turn for the client timeout behind a gateway that keeps the
+			// chunked body open.
+			break
 		}
 		var chunk openaiStreamChunk
 		if err := json.Unmarshal([]byte(payload), &chunk); err != nil {

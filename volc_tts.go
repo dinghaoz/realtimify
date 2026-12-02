@@ -64,6 +64,7 @@ const (
 	volcFlagLastNoSeq     = 0b0010
 	volcFlagNegativeSeq   = 0b0011
 	volcSerializationJSON = 0b0001
+	volcSerializationNone = 0b0000
 	volcCompressionNone   = 0b0000
 	volcCompressionGzip   = 0b0001
 )
@@ -127,10 +128,14 @@ func parseVolcMessage(b []byte) (volcMessage, error) {
 		return m, fmt.Errorf("realtimify: volc frame too short (%d bytes)", len(b))
 	}
 	headerWords := int(b[0] & 0x0f)
+	headerBytes := headerWords * 4
+	if headerBytes < 4 || headerBytes > len(b) {
+		return m, fmt.Errorf("realtimify: volc frame header of %d bytes does not fit in %d", headerBytes, len(b))
+	}
 	m.msgType = b[1] >> 4
 	m.flags = b[1] & 0x0f
 	compression := b[2] & 0x0f
-	rest := b[headerWords*4:]
+	rest := b[headerBytes:]
 	if len(rest) < 4 {
 		return m, errors.New("realtimify: volc frame has no body")
 	}
@@ -163,24 +168,34 @@ func parseVolcMessage(b []byte) (volcMessage, error) {
 		}
 	}
 	if m.msgType == volcMsgError {
+		// Error frames carry the vendor's code and message length before the
+		// message itself — not a plain payload length. Reading the message
+		// bytes as a length turned every vendor error into "payload truncated"
+		// and threw away the code that says what went wrong.
 		if len(rest) < 8 {
 			return m, errors.New("realtimify: volc error frame truncated")
 		}
 		m.errorCode = binary.BigEndian.Uint32(rest)
+		size := int(binary.BigEndian.Uint32(rest[4:]))
 		rest = rest[8:]
-	}
-	if len(rest) < 4 {
-		if len(rest) == 0 {
-			return m, nil
+		if size < 0 || len(rest) < size {
+			return m, fmt.Errorf("realtimify: volc error message of %d bytes does not fit in %d", size, len(rest))
 		}
-		return m, errors.New("realtimify: volc payload length truncated")
+		m.payload = rest[:size]
+	} else {
+		if len(rest) < 4 {
+			if len(rest) == 0 {
+				return m, nil
+			}
+			return m, errors.New("realtimify: volc payload length truncated")
+		}
+		size := int(binary.BigEndian.Uint32(rest))
+		rest = rest[4:]
+		if len(rest) < size {
+			return m, errors.New("realtimify: volc payload truncated")
+		}
+		m.payload = rest[:size]
 	}
-	size := int(binary.BigEndian.Uint32(rest))
-	rest = rest[4:]
-	if len(rest) < size {
-		return m, errors.New("realtimify: volc payload truncated")
-	}
-	m.payload = rest[:size]
 	if compression == volcCompressionGzip && len(m.payload) > 0 {
 		out, err := gunzip(m.payload)
 		if err != nil {

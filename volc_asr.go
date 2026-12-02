@@ -111,14 +111,24 @@ func (v *VolcASR) Open(ctx context.Context, opts ASROptions, onPartial func(text
 	return s, nil
 }
 
-// volcASRPacket frames a gzip'd payload. Sequence is present whenever flags
-// carry the "with sequence" bit.
+// volcASRPacket frames a gzip'd JSON payload. Sequence is present whenever
+// flags carry the "with sequence" bit.
 func volcASRPacket(msgType, flags byte, seq int32, payload []byte) []byte {
+	return volcClientPacket(msgType, flags, volcSerializationJSON, seq, payload)
+}
+
+// volcAudioPacket frames raw PCM. Audio-only messages carry no serialization:
+// labelling them JSON makes a spec-following server try to decode the samples.
+func volcAudioPacket(msgType, flags byte, seq int32, payload []byte) []byte {
+	return volcClientPacket(msgType, flags, volcSerializationNone, seq, payload)
+}
+
+func volcClientPacket(msgType, flags, serialization byte, seq int32, payload []byte) []byte {
 	var buf bytes.Buffer
 	buf.Write([]byte{
 		0x11,
 		byte(msgType<<4) | flags,
-		byte(volcSerializationJSON<<4) | volcCompressionGzip,
+		byte(serialization<<4) | volcCompressionGzip,
 		0x00,
 	})
 	_ = binary.Write(&buf, binary.BigEndian, seq)
@@ -135,6 +145,11 @@ func gzipBytes(b []byte) []byte {
 	_ = w.Close()
 	return buf.Bytes()
 }
+
+// volcASRWriteTimeout bounds one push. Push runs on the session's frame loop
+// and holds the session mutex, so a vendor that stops reading must not be able
+// to block it forever (Close needs the same mutex to break the wait).
+const volcASRWriteTimeout = 10 * time.Second
 
 type volcASRSession struct {
 	conn      *websocket.Conn
@@ -166,8 +181,9 @@ func (s *volcASRSession) Push(_ context.Context, pcm16k []byte) error {
 		return nil
 	}
 	s.seq++
+	_ = s.conn.SetWriteDeadline(time.Now().Add(volcASRWriteTimeout))
 	if err := s.conn.WriteMessage(websocket.BinaryMessage,
-		volcASRPacket(volcMsgAudioOnlyReq, volcFlagPositiveSeq, s.seq, previous)); err != nil {
+		volcAudioPacket(volcMsgAudioOnlyReq, volcFlagPositiveSeq, s.seq, previous)); err != nil {
 		s.err = err
 		return err
 	}
@@ -189,8 +205,9 @@ func (s *volcASRSession) Finish(ctx context.Context) (string, error) {
 	if len(tail) > 0 {
 		s.seq++
 		// A negative sequence marks the last packet and triggers the final pass.
+		_ = s.conn.SetWriteDeadline(time.Now().Add(volcASRWriteTimeout))
 		sendErr = s.conn.WriteMessage(websocket.BinaryMessage,
-			volcASRPacket(volcMsgAudioOnlyReq, volcFlagNegativeSeq, -s.seq, tail))
+			volcAudioPacket(volcMsgAudioOnlyReq, volcFlagNegativeSeq, -s.seq, tail))
 	} else {
 		sendErr = errors.New("realtimify: volcengine asr finished with no audio")
 	}
@@ -321,10 +338,14 @@ func parseVolcASRResponse(b []byte) (msgType, flags byte, code uint32, payload [
 		return 0, 0, 0, nil, fmt.Errorf("realtimify: volc asr frame too short (%d bytes)", len(b))
 	}
 	headerWords := int(b[0] & 0x0f)
+	headerBytes := headerWords * 4
+	if headerBytes < 4 || headerBytes > len(b) {
+		return 0, 0, 0, nil, fmt.Errorf("realtimify: volc asr frame header of %d bytes does not fit in %d", headerBytes, len(b))
+	}
 	msgType = b[1] >> 4
 	flags = b[1] & 0x0f
 	compression := b[2] & 0x0f
-	rest := b[headerWords*4:]
+	rest := b[headerBytes:]
 	if flags&volcFlagPositiveSeq != 0 || flags&volcFlagNegativeSeq != 0 {
 		if len(rest) < 4 {
 			return 0, 0, 0, nil, errors.New("realtimify: volc asr frame missing sequence")

@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -144,7 +145,10 @@ func readBytePlusTTS(body io.Reader, onPCM func([]byte) error) error {
 		}
 		if err := dec.Decode(&chunk); err != nil {
 			if err == io.EOF {
-				return nil
+				// A stream that ends without the finish document was cut short
+				// (gateway restart, idle close); reporting success would hand
+				// the caller a silently truncated clause.
+				return errors.New("realtimify: byteplus tts ended without a finish document")
 			}
 			return fmt.Errorf("realtimify: decode byteplus tts: %w", err)
 		}

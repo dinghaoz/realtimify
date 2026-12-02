@@ -241,6 +241,16 @@ func (s *ASRSession) readLoop(onPartial func(text string) error) {
 	for {
 		msgType, data, err := s.conn.ReadMessage()
 		if err != nil {
+			// A socket that dies while the user is still speaking is a failure:
+			// Finish would otherwise hand back the last partial as the whole
+			// transcript with a nil error. Once Finish has sent the last packet,
+			// the vendor closing is the expected end of the stream.
+			s.mu.Lock()
+			finished := s.finished
+			s.mu.Unlock()
+			if !finished {
+				s.setErr(err)
+			}
 			return
 		}
 		if msgType != websocket.BinaryMessage {

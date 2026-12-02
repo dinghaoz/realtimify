@@ -226,19 +226,28 @@ func (e *Endpointer) ClientTurnStarted() {
 
 // ClientTurnEnded records that the client sent activityEnd (or audioStreamEnd).
 // It releases a client-owned turn and starts the post-turn mute window.
-func (e *Endpointer) ClientTurnEnded() {
-	if e.turnOpen {
-		e.close()
+//
+// It reports whether a turn was still open: a client can send its end after the
+// server's own VAD already committed the utterance, and committing an empty
+// turn then would send a second turnComplete into the reply that is playing.
+func (e *Endpointer) ClientTurnEnded() bool {
+	if !e.turnOpen {
+		return false
 	}
+	e.close()
+	return true
 }
 
 // frame feeds one analysis window through the state machine.
 func (e *Endpointer) frame(frame []byte, speaking bool) []EndpointEvent {
 	rms := frameRMS(frame)
 
-	// A new reply starts: the opening frames calibrate the leak.
+	// A new reply starts: the opening frames calibrate the leak. The mute window
+	// was only covering the gap until this audio; it must not survive into the
+	// next utterance, or the caller's first 300 ms after the reply are dropped.
 	if speaking && !e.speaking {
 		e.calibrate = e.opts.EchoCalibrationFrames
+		e.mute = 0
 	}
 	e.speaking = speaking
 

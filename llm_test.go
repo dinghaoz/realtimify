@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 )
@@ -69,6 +70,53 @@ func TestGeminiLLMStreamsText(t *testing.T) {
 	require.Equal(t, 12, res.Usage.PromptTokenCount)
 	require.Equal(t, 7, res.Usage.CandidatesTokenCount, "thoughts are billed as output")
 	require.Equal(t, 19, res.Usage.TotalTokenCount)
+}
+
+// TestGeminiLLMStopsAtDone: the sentinel ends the stream. Waiting for EOF
+// instead would hold the turn for the client timeout behind a gateway that
+// keeps the chunked body open.
+func TestGeminiLLMStopsAtDone(t *testing.T) {
+	release := make(chan struct{})
+	t.Cleanup(func() { close(release) })
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = fmt.Fprint(w, "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"你好\"}]}}]}\n\n")
+		_, _ = fmt.Fprint(w, "data: [DONE]\n\n")
+		w.(http.Flusher).Flush()
+		// The body stays open, as a buffering gateway would keep it.
+		select {
+		case <-release:
+		case <-r.Context().Done():
+		}
+	}))
+	t.Cleanup(srv.Close)
+
+	budget := 0
+	llm := &GeminiLLM{
+		BaseURL: srv.URL, Project: "proj", Location: "global", Model: "gemini-x",
+		APIKey: "test-key", ThinkingBudget: &budget,
+	}
+
+	type outcome struct {
+		res  LLMResult
+		err  error
+		took time.Duration
+	}
+	done := make(chan outcome, 1)
+	started := time.Now()
+	go func() {
+		res, err := llm.Stream(context.Background(), LLMRequest{Prompt: "hi"}, func(string) error { return nil })
+		done <- outcome{res: res, err: err, took: time.Since(started)}
+	}()
+
+	select {
+	case out := <-done:
+		require.NoError(t, out.err)
+		require.Equal(t, "你好", out.res.Text)
+		require.Less(t, out.took, 2*time.Second, "the sentinel must end the stream without waiting for EOF")
+	case <-time.After(3 * time.Second):
+		t.Fatal("readGeminiSSE did not stop at [DONE]")
+	}
 }
 
 // TestGeminiLLMRequestModelOverridesDefault pins the per-request model: a turn

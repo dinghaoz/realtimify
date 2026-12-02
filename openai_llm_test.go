@@ -229,3 +229,24 @@ func TestOpenAIBuildRequestMapsToolHistory(t *testing.T) {
 	require.Equal(t, "c1", req.Messages[1].ToolCallID)
 	require.Equal(t, `{"ok":true}`, req.Messages[1].Content)
 }
+
+// TestOpenAIBuildRequestKeepsTheWordsAfterToolResults: when the caller speaks
+// while a call is open, the pipeline records the closing results and the words
+// in one entry. OpenAI requires the tool messages to follow the assistant call;
+// the user's text has to come after them, not replace or precede them.
+func TestOpenAIBuildRequestKeepsTheWordsAfterToolResults(t *testing.T) {
+	req := (&OpenAILLM{}).buildRequest(LLMRequest{
+		History: []LLMMessage{
+			{Role: "assistant", ToolCalls: []FunctionCall{{ID: "c1", Name: "f"}}},
+			{Role: "user", Text: "算了", ToolResults: []FunctionResponse{
+				{ID: "c1", Response: json.RawMessage(`{"error":"tool call was not executed"}`)},
+			}},
+		},
+	}, "m")
+
+	require.Len(t, req.Messages, 3)
+	require.Equal(t, "tool", req.Messages[1].Role)
+	require.Equal(t, "c1", req.Messages[1].ToolCallID)
+	require.Equal(t, "user", req.Messages[2].Role)
+	require.Equal(t, "算了", req.Messages[2].Content)
+}

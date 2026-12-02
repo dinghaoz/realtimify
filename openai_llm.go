@@ -102,6 +102,12 @@ func (o *OpenAILLM) buildRequest(req LLMRequest, model string) openaiChatRequest
 					Content:    payload,
 				})
 			}
+			// A caller can speak while a tool is running; the pipeline closes
+			// the calls out and carries the words in the same history entry.
+			// The text belongs after the tool messages, not before them.
+			if m.Text != "" {
+				out.Messages = append(out.Messages, openaiMessage{Role: "user", Content: m.Text})
+			}
 		case len(m.ToolCalls) > 0:
 			calls := make([]openaiToolCall, 0, len(m.ToolCalls))
 			for _, call := range m.ToolCalls {

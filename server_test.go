@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -416,6 +417,122 @@ func TestServerVADBargesInOnSpeech(t *testing.T) {
 			return
 		}
 	}
+}
+
+// TestServerIgnoresALateClientEnd: a client streaming without activity markers
+// may still send audioStreamEnd. The VAD already committed and answered the
+// utterance, so the late end must not commit an empty turn of its own — that
+// writes a turnComplete into whatever the caller is doing next.
+func TestServerIgnoresALateClientEnd(t *testing.T) {
+	ts := newTestServer(t, Script{
+		ChunkMS: 5,
+		TTFBMS:  5,
+		Turns:   []ScriptTurn{{UserTranscript: "你好", AssistantText: "你好呀", AudioMS: 60}},
+	}, "")
+	c := dial(t, ts, "", nil)
+	setupSession(t, c)
+
+	sendPCM(t, c, append(speechFrames(10, 0.1), silenceFrames(90)...))
+
+	// Drain the whole VAD turn.
+	for {
+		ev := readEvent(t, c)
+		if sc := ev.ServerContent; sc != nil && sc.TurnComplete {
+			break
+		}
+	}
+
+	// The client's own stream end arrives long after the server ended the turn.
+	require.NoError(t, c.WriteJSON(ClientEvent{RealtimeInput: &RealtimeInput{AudioStreamEnd: true}}))
+
+	// A second, empty commit would answer immediately with a turnComplete.
+	require.NoError(t, c.SetReadDeadline(time.Now().Add(300*time.Millisecond)))
+	for {
+		var ev ServerEvent
+		if err := c.ReadJSON(&ev); err != nil {
+			return
+		}
+		if sc := ev.ServerContent; sc != nil && sc.TurnComplete {
+			t.Fatal("the late client end committed an empty turn")
+		}
+	}
+}
+
+// orderEngine records the order of a cancelled turn's history write and the
+// next turn's request. The server must not let the next turn overtake the
+// unwinding one.
+type orderEngine struct {
+	mu      sync.Mutex
+	events  []string
+	started chan struct{}
+}
+
+func (e *orderEngine) add(event string) {
+	e.mu.Lock()
+	e.events = append(e.events, event)
+	e.mu.Unlock()
+}
+
+func (e *orderEngine) PushAudio(context.Context, []byte, Sink) error        { return nil }
+func (e *orderEngine) CommitUserTurn(context.Context, Sink) (string, error) { return "", nil }
+func (e *orderEngine) SubmitToolResults(context.Context, []FunctionResponse, Sink) error {
+	return nil
+}
+func (e *orderEngine) UpdateTools(context.Context, []Tool) error { return nil }
+func (e *orderEngine) Close() error                              { return nil }
+
+func (e *orderEngine) Respond(ctx context.Context, text string, sink Sink) error {
+	if text == "first" {
+		e.add("first entered")
+		close(e.started)
+		<-ctx.Done()
+		// The real pipeline records the words it already spoke here, after the
+		// barge-in cancelled it.
+		time.Sleep(50 * time.Millisecond)
+		e.add("first recorded")
+		return ctx.Err()
+	}
+	e.add("second entered")
+	return sink.TurnComplete(ctx)
+}
+
+func TestServerLetsACancelledTurnRecordBeforeTheNextStarts(t *testing.T) {
+	engine := &orderEngine{started: make(chan struct{})}
+	srv := &Server{
+		Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
+		Engine: func(context.Context, *Setup) (Engine, error) { return engine, nil },
+	}
+	ts := httptest.NewServer(srv)
+	t.Cleanup(ts.Close)
+	c := dial(t, ts, "", nil)
+	setupSession(t, c)
+
+	sendText := func(text string) {
+		require.NoError(t, c.WriteJSON(ClientEvent{ClientContent: &ClientContent{
+			Turns:        []Content{{Role: "user", Parts: []Part{{Text: text}}}},
+			TurnComplete: true,
+		}}))
+	}
+	sendText("first")
+	select {
+	case <-engine.started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("the first turn did not start")
+	}
+	sendText("second")
+
+	for {
+		ev := readEvent(t, c)
+		if sc := ev.ServerContent; sc != nil && sc.TurnComplete {
+			break
+		}
+	}
+
+	engine.mu.Lock()
+	events := append([]string(nil), engine.events...)
+	engine.mu.Unlock()
+	require.Equal(t, []string{"first entered", "first recorded", "second entered"}, events,
+		"the next turn must wait for the cancelled one to record what it said")
 }
 
 // TestNewHandleIsURLSafeAndUnique: the handle travels in JSON as a tool-call

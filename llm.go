@@ -39,8 +39,10 @@ type LLMRequest struct {
 	MaxOutputTokens int
 }
 
-// LLMMessage is one prior turn. Exactly one of Text, ToolCalls and ToolResults
-// is normally set; tool turns carry calls (assistant) or results (user).
+// LLMMessage is one prior turn. Tool turns carry calls (assistant) or results
+// (user). A user message may combine Text and ToolResults when the caller spoke
+// while a tool call was open: the results close the call and the text follows
+// them.
 type LLMMessage struct {
 	Role string // "user" or "model"
 	Text string
@@ -278,8 +280,14 @@ func readGeminiSSE(body io.Reader, onText func(string) error) (LLMResult, error)
 			continue
 		}
 		payload := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
-		if payload == "" || payload == "[DONE]" {
+		if payload == "" {
 			continue
+		}
+		if payload == "[DONE]" {
+			// The sentinel ends the stream. Waiting for EOF instead would block
+			// the turn for the client timeout behind a gateway that keeps the
+			// chunked body open.
+			break
 		}
 		var chunk geminiStreamChunk
 		if err := json.Unmarshal([]byte(payload), &chunk); err != nil {

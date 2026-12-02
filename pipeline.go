@@ -2,7 +2,9 @@ package realtimify
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"io"
 	"strings"
 	"sync"
 	"time"
@@ -147,27 +149,57 @@ func (p *Pipeline) reportTranscript(ctx context.Context, sink Sink, text string)
 // whole reply.
 func (p *Pipeline) Respond(ctx context.Context, userText string, sink Sink) error {
 	p.mu.Lock()
-	p.history = append(p.history, LLMMessage{Role: "user", Text: userText})
+	// The caller can speak again while a tool call is open (or while the client
+	// executes it). Leaving the call unanswered puts an assistant message with
+	// tool_calls directly before a user message, which every backend rejects as
+	// malformed history, so the call is closed out as not executed.
+	pending := p.pending
+	p.pending = nil
+	var results []FunctionResponse
+	if len(pending) > 0 {
+		results = unansweredToolResults(pending)
+	}
+	p.history = append(p.history, LLMMessage{Role: "user", Text: userText, ToolResults: results})
 	history := append([]LLMMessage(nil), p.history...)
 	tools := p.effectiveToolsLocked()
 	instruction := p.cfg.LLMOptions.SystemInstruction
 	p.mu.Unlock()
 
-	return p.generate(ctx, LLMRequest{
+	req := LLMRequest{
 		Model:             p.cfg.LLMOptions.Model,
 		SystemInstruction: instruction,
-		History:           history[:len(history)-1],
-		Prompt:            userText,
 		Tools:             tools,
 		Temperature:       p.cfg.LLMOptions.Temperature,
 		MaxOutputTokens:   p.cfg.LLMOptions.MaxOutputTokens,
-	}, sink)
+	}
+	if len(results) > 0 {
+		// The call results and the caller's words are one history entry that
+		// both backends render in order (tool messages, then the text).
+		req.History = history
+	} else {
+		req.History = history[:len(history)-1]
+		req.Prompt = userText
+	}
+	return p.generate(ctx, req, sink)
 }
+
+// ErrNoPendingToolCalls reports a tool response that answers no call: the
+// caller already spoke (which closed the calls out as not executed) or the
+// response is a duplicate.
+var ErrNoPendingToolCalls = errors.New("realtimify: no tool call is waiting for a result")
 
 // SubmitToolResults resumes the turn after the client ran its functions.
 func (p *Pipeline) SubmitToolResults(ctx context.Context, results []FunctionResponse, sink Sink) error {
 	p.mu.Lock()
-	results = fillToolResultIDs(results, p.pending)
+	if len(p.pending) == 0 {
+		p.mu.Unlock()
+		// No call is waiting: the caller already moved on (Respond closed the
+		// calls out) or this is a duplicate response. Appending it would put
+		// tool messages before any assistant tool_calls, which an
+		// OpenAI-compatible backend rejects on every later request.
+		return ErrNoPendingToolCalls
+	}
+	results = resolveToolResults(results, p.pending)
 	p.history = append(p.history, LLMMessage{Role: "user", ToolResults: results})
 	history := append([]LLMMessage(nil), p.history...)
 	tools := p.effectiveToolsLocked()
@@ -186,38 +218,69 @@ func (p *Pipeline) SubmitToolResults(ctx context.Context, results []FunctionResp
 	}, sink)
 }
 
-// fillToolResultIDs gives each result without an id the id of the pending call
-// it answers. Gemini clients are not required to echo the call id, while an
-// OpenAI-compatible backend rejects a tool message that has no tool_call_id —
-// so without this every function turn through those backends fails.
-func fillToolResultIDs(results []FunctionResponse, pending []FunctionCall) []FunctionResponse {
+// resolveToolResults pairs the client's responses with the calls that are
+// waiting for them, in call order.
+//
+// A protocol conversation needs exactly one response per call: an
+// OpenAI-compatible backend rejects a tool message without a tool_call_id, and
+// answers every later request with a 400 once a call is left unanswered. Gemini
+// clients are not required to echo the id, so a response without one is matched
+// by name — and consumed, so two parallel calls to the same function get
+// distinct responses. A call the client skipped gets an explicit error result;
+// a result that matches no call is dropped because it cannot be attached to
+// anything.
+func resolveToolResults(results []FunctionResponse, pending []FunctionCall) []FunctionResponse {
 	if len(pending) == 0 {
 		return results
 	}
-	missing := false
-	for _, result := range results {
-		if result.ID == "" {
-			missing = true
-			break
-		}
-	}
-	if !missing {
-		return results
-	}
-	filled := make([]FunctionResponse, len(results))
-	copy(filled, results)
-	for i := range filled {
-		if filled[i].ID != "" {
-			continue
-		}
-		for _, call := range pending {
-			if call.Name == filled[i].Name {
-				filled[i].ID = call.ID
+	out := make([]FunctionResponse, 0, len(pending))
+	used := make([]bool, len(results))
+	for _, call := range pending {
+		matched := -1
+		for i, result := range results {
+			if used[i] {
+				continue
+			}
+			if (result.ID != "" && result.ID == call.ID) ||
+				(result.ID == "" && result.Name == call.Name) {
+				matched = i
 				break
 			}
 		}
+		if matched < 0 {
+			out = append(out, FunctionResponse{
+				ID:       call.ID,
+				Name:     call.Name,
+				Response: json.RawMessage(`{"error":"tool did not return a result"}`),
+			})
+			continue
+		}
+		used[matched] = true
+		result := results[matched]
+		if result.ID == "" {
+			result.ID = call.ID
+		}
+		if result.Name == "" {
+			result.Name = call.Name
+		}
+		out = append(out, result)
 	}
-	return filled
+	return out
+}
+
+// unansweredToolResults closes out calls that will never run because the caller
+// moved on. The model must see one response per call or the history is
+// malformed for every later turn.
+func unansweredToolResults(calls []FunctionCall) []FunctionResponse {
+	out := make([]FunctionResponse, 0, len(calls))
+	for _, call := range calls {
+		out = append(out, FunctionResponse{
+			ID:       call.ID,
+			Name:     call.Name,
+			Response: json.RawMessage(`{"error":"tool call was not executed"}`),
+		})
+	}
+	return out
 }
 
 // UpdateTools swaps the function set for later turns.
@@ -246,16 +309,22 @@ func (p *Pipeline) effectiveToolsLocked() []Tool {
 	return append([]Tool(nil), p.cfg.Tools...)
 }
 
-// Close releases the open recognition stream, if any.
+// Close releases the pipeline's resources: the open recognition stream and any
+// stage that holds a connection (the TTS keeps a warm vendor socket). Stages in
+// Config belong to the pipeline that wraps them.
 func (p *Pipeline) Close() error {
 	p.asrMu.Lock()
 	session := p.asr
 	p.asr = nil
 	p.asrMu.Unlock()
+	var errs []error
 	if session != nil {
-		return session.Close()
+		errs = append(errs, session.Close())
 	}
-	return nil
+	if closer, ok := p.cfg.TTS.(io.Closer); ok {
+		errs = append(errs, closer.Close())
+	}
+	return errors.Join(errs...)
 }
 
 func (p *Pipeline) generate(ctx context.Context, req LLMRequest, sink Sink) error {
@@ -296,21 +365,19 @@ func (p *Pipeline) generate(ctx context.Context, req LLMRequest, sink Sink) erro
 		return nil
 	})
 	if err != nil {
+		// Whatever reached the caller is part of the conversation, even when
+		// the vendor failed mid-turn. Dropping it leaves two user messages in a
+		// row and makes every later request malformed.
+		p.recordAssistant(spoken.String(), nil)
 		if ctx.Err() != nil {
-			// A barged-in turn still has to be recorded. Without it the next
-			// request carries two consecutive user messages, and the model
-			// answers the abandoned one first — the caller hears the sentence
-			// it just interrupted again, and its real question comes a minute
-			// later.
-			p.recordAssistant(spoken.String(), nil)
 			return ctx.Err()
 		}
 		return err
 	}
 	if rest := buffered.flush(); rest != "" {
 		if err := speak(rest); err != nil {
+			p.recordAssistant(spoken.String(), nil)
 			if ctx.Err() != nil {
-				p.recordAssistant(spoken.String(), nil)
 				return ctx.Err()
 			}
 			return err

@@ -106,6 +106,27 @@ func TestEndpointerForwardsEverythingInAClientTurn(t *testing.T) {
 		"speech after the mute window opens a new turn")
 }
 
+// TestEndpointerDropsTheMuteWindowOnceTheReplyStarts: the mute window only
+// covers the gap between a turn closing and the reply's first audio. A reply
+// that starts right away must not leave it armed, or the caller's next 300 ms
+// are swallowed after playback.
+func TestEndpointerDropsTheMuteWindowOnceTheReplyStarts(t *testing.T) {
+	ep := NewEndpointer(EndpointOptions{})
+	ep.ClientTurnStarted()
+	pushFrames(ep, 1, 0.05, false)
+	require.True(t, ep.ClientTurnEnded())
+	require.False(t, ep.ClientTurnEnded(), "a second end has no turn left to close")
+
+	// The reply begins immediately; its opening frame is echo calibration.
+	require.Empty(t, pushFrames(ep, 1, 0.02, true))
+
+	// Playback stops and the caller answers without waiting. The mute window is
+	// gone, so the usual 60 ms onset opens the turn.
+	require.Empty(t, pushFrames(ep, 2, 0.1, false))
+	require.Equal(t, EndpointStart, pushFrames(ep, 1, 0.1, false)[0].Kind,
+		"a reply that played must not leave the caller muted")
+}
+
 // TestEndpointerCapsAnEndpointerTurn: continuous noise must not hold a turn the
 // endpointer opened open forever.
 func TestEndpointerCapsAnEndpointerTurn(t *testing.T) {

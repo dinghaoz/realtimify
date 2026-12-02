@@ -485,8 +485,137 @@ func TestPipelineFillsMissingToolResultIDs(t *testing.T) {
 	require.Equal(t, "call_7", results[0].ID, "the id of the pending call must be restored")
 }
 
-// --- fakes ---
+// TestPipelineClosesOpenToolCallsWhenTheCallerSpeaks: a caller can talk again
+// while a tool call is still open. The calls must be answered with an explicit
+// error result in the same history entry as the new words, or every later
+// request carries an assistant tool_calls message followed by a plain user
+// message — the shape both backends reject.
+func TestPipelineClosesOpenToolCallsWhenTheCallerSpeaks(t *testing.T) {
+	llm := &fakeLLM{toolCalls: []FunctionCall{
+		{ID: "c1", Name: "book"},
+		{ID: "c2", Name: "book"},
+	}}
+	p := NewPipeline(Config{LLM: llm, TTS: &fakeTTS{}})
+	sink := &recordingSink{}
+	ctx := context.Background()
 
+	require.NoError(t, p.Respond(ctx, "订两个会议室", sink))
+	require.Len(t, sink.toolCalls, 2)
+
+	llm.toolCalls = nil
+	llm.fragments = []string{"好的。"}
+	require.NoError(t, p.Respond(ctx, "算了", sink))
+
+	req := llm.lastReq
+	require.Empty(t, req.Prompt, "the tool results and the words travel in history")
+	require.Len(t, req.History, 3)
+	require.Equal(t, "user", req.History[0].Role)
+	require.Len(t, req.History[1].ToolCalls, 2)
+	results := req.History[2].ToolResults
+	require.Len(t, results, 2, "one response per call")
+	require.Equal(t, "c1", results[0].ID)
+	require.Equal(t, "c2", results[1].ID)
+	require.Contains(t, string(results[0].Response), "not executed")
+	require.Equal(t, "算了", req.History[2].Text)
+}
+
+// TestPipelinePadsToolCallsTheClientSkipped: a client may return fewer results
+// than calls. The missing calls still need a response.
+func TestPipelinePadsToolCallsTheClientSkipped(t *testing.T) {
+	llm := &fakeLLM{toolCalls: []FunctionCall{
+		{ID: "c1", Name: "weather"},
+		{ID: "c2", Name: "book"},
+	}}
+	p := NewPipeline(Config{LLM: llm, TTS: &fakeTTS{}})
+	sink := &recordingSink{}
+	ctx := context.Background()
+
+	require.NoError(t, p.Respond(ctx, "查天气并订会议室", sink))
+	llm.toolCalls = nil
+	llm.fragments = []string{"好了。"}
+	require.NoError(t, p.SubmitToolResults(ctx, []FunctionResponse{{
+		ID: "c1", Name: "weather", Response: json.RawMessage(`{"temp":3}`),
+	}}, sink))
+
+	results := llm.lastReq.History[2].ToolResults
+	require.Len(t, results, 2)
+	require.Equal(t, "c1", results[0].ID)
+	require.Equal(t, `{"temp":3}`, string(results[0].Response))
+	require.Equal(t, "c2", results[1].ID)
+	require.Contains(t, string(results[1].Response), "did not return")
+}
+
+// TestPipelinePairsParallelCallsOfTheSameFunction: two calls to the same
+// function in one turn are two different operations. The id-less responses a
+// Gemini client sends must be consumed one per call, not all bound to the first.
+func TestPipelinePairsParallelCallsOfTheSameFunction(t *testing.T) {
+	llm := &fakeLLM{toolCalls: []FunctionCall{
+		{ID: "c1", Name: "book"},
+		{ID: "c2", Name: "book"},
+	}}
+	p := NewPipeline(Config{LLM: llm, TTS: &fakeTTS{}})
+	sink := &recordingSink{}
+	ctx := context.Background()
+
+	require.NoError(t, p.Respond(ctx, "订两个会议室", sink))
+	llm.toolCalls = nil
+	llm.fragments = []string{"订好了。"}
+	require.NoError(t, p.SubmitToolResults(ctx, []FunctionResponse{
+		{Name: "book", Response: json.RawMessage(`{"room":"A"}`)},
+		{Name: "book", Response: json.RawMessage(`{"room":"B"}`)},
+	}, sink))
+
+	results := llm.lastReq.History[2].ToolResults
+	require.Len(t, results, 2)
+	require.Equal(t, "c1", results[0].ID)
+	require.JSONEq(t, `{"room":"A"}`, string(results[0].Response))
+	require.Equal(t, "c2", results[1].ID)
+	require.JSONEq(t, `{"room":"B"}`, string(results[1].Response))
+}
+
+// TestPipelineRejectsToolResultsWithNoOpenCall: the caller spoke, which closed
+// the calls out; a response arriving afterwards cannot be attached to anything
+// and must not enter the history.
+func TestPipelineRejectsToolResultsWithNoOpenCall(t *testing.T) {
+	p := NewPipeline(Config{LLM: &fakeLLM{}, TTS: &fakeTTS{}})
+	err := p.SubmitToolResults(context.Background(), []FunctionResponse{
+		{ID: "c1", Name: "book", Response: json.RawMessage(`{"ok":true}`)},
+	}, &recordingSink{})
+	require.ErrorIs(t, err, ErrNoPendingToolCalls)
+	require.Empty(t, p.history)
+}
+
+// TestPipelineRecordsASpokenReplyWhenTheVendorFails: text already reached the
+// caller when the model stream died. It is part of the conversation even though
+// the turn failed; dropping it leaves two user messages in a row.
+func TestPipelineRecordsASpokenReplyWhenTheVendorFails(t *testing.T) {
+	llm := &fakeLLM{fragments: []string{"第一句。"}, err: errors.New("upstream reset")}
+	p := NewPipeline(Config{LLM: llm, TTS: &fakeTTS{}})
+	sink := &recordingSink{}
+
+	err := p.Respond(context.Background(), "你好", sink)
+	require.ErrorContains(t, err, "upstream reset")
+	require.Equal(t, []LLMMessage{
+		{Role: "user", Text: "你好"},
+		{Role: "assistant", Text: "第一句。"},
+	}, p.history)
+}
+
+// TestPipelineCloseClosesTheTTS: a provider may hold a warm vendor connection
+// (Volcengine TTS does); the session's engine close has to release it.
+func TestPipelineCloseClosesTheTTS(t *testing.T) {
+	tts := &closeTTS{}
+	p := NewPipeline(Config{TTS: tts})
+	require.NoError(t, p.Close())
+	require.True(t, tts.closed)
+}
+
+type closeTTS struct{ closed bool }
+
+func (c *closeTTS) Speak(context.Context, string, TTSOptions, func([]byte) error) error { return nil }
+func (c *closeTTS) Close() error                                                        { c.closed = true; return nil }
+
+// --- fakes ---
 type recordingSink struct {
 	userText      []string
 	assistantText []string
@@ -536,6 +665,7 @@ func (r *recordingSink) TurnComplete(context.Context) error {
 type fakeLLM struct {
 	fragments []string
 	toolCalls []FunctionCall
+	err       error // returned after the fragments, to simulate a vendor failure
 	lastReq   LLMRequest
 }
 
@@ -545,6 +675,9 @@ func (f *fakeLLM) Stream(_ context.Context, req LLMRequest, onText func(string) 
 		if err := onText(fragment); err != nil {
 			return LLMResult{}, err
 		}
+	}
+	if f.err != nil {
+		return LLMResult{}, f.err
 	}
 	text := strings.Join(f.fragments, "")
 	return LLMResult{

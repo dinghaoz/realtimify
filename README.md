@@ -86,7 +86,9 @@ The turn loop is provider-agnostic:
   it completes — the first audio frame does not wait for the whole reply;
 - a tool call is emitted as `toolCall` and **does not** complete the turn; the
   client's `toolResponse` resumes the same turn, and the call/response pair is
-  replayed to the model as history;
+  replayed to the model as history. If the caller speaks before the client
+  answers, the open calls are closed as "not executed" so the history stays
+  valid for every later request;
 - `activityStart` during playback emits `interrupted` and stops synthesis;
   with server-side VAD the same happens when the caller simply talks over the
   reply — the client does not have to announce it;

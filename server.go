@@ -157,6 +157,10 @@ type session struct {
 	setup  *Setup
 	turn   *activeTurn
 	turnID uint64
+	// lastDone is the done channel of the most recently started turn. A turn
+	// cancelled by a barge-in is still recording what it already said, and the
+	// next turn must let that land first or the history order flips.
+	lastDone chan struct{}
 
 	// ep detects the caller's utterance boundaries. It is nil when the server
 	// is configured for client-driven boundaries only.
@@ -169,6 +173,9 @@ type activeTurn struct {
 	// audio records that the assistant's reply has actually started playing
 	// out. Before that the caller may talk without it being a barge-in.
 	audio bool
+	// done closes when the turn's goroutine has returned, including the
+	// history entry it writes for a reply that was cut short.
+	done chan struct{}
 }
 
 func (s *session) run() {
@@ -320,8 +327,11 @@ func (s *session) handleRealtimeInput(in *RealtimeInput) bool {
 	}
 
 	if in.ActivityEnd != nil || in.AudioStreamEnd {
-		if s.ep != nil {
-			s.ep.ClientTurnEnded()
+		if s.ep != nil && !s.ep.ClientTurnEnded() {
+			// The VAD already ended this utterance (the client is streaming
+			// without markers and its end arrived late). Committing nothing
+			// would emit a turnComplete into the reply that is playing.
+			return true
 		}
 		s.commitUserTurn()
 	}
@@ -489,6 +499,10 @@ func (s *session) engineOrNil() Engine {
 	return s.engine
 }
 
+// turnSettleTimeout bounds how long a new turn waits for the turn it replaced
+// to finish recording a reply that was cut short.
+const turnSettleTimeout = 2 * time.Second
+
 // startTurn runs one assistant turn on its own goroutine. Starting a turn while
 // another is still speaking is a barge-in: the old turn is cancelled and the
 // client is told to stop playback.
@@ -497,12 +511,34 @@ func (s *session) startTurn(run func(context.Context, Sink) error) {
 
 	ctx, cancel := context.WithCancel(s.ctx)
 	s.mu.Lock()
+	previous := s.lastDone
 	s.turnID++
 	id := s.turnID
-	s.turn = &activeTurn{id: id, cancel: cancel}
+	turn := &activeTurn{id: id, cancel: cancel, done: make(chan struct{})}
+	s.turn = turn
+	s.lastDone = turn.done
 	s.mu.Unlock()
 
 	go func() {
+		defer close(turn.done)
+		defer cancel()
+		// The turn this one replaces may still be unwinding: an interrupted
+		// reply records the words it already spoke after its context dies. If
+		// this turn appends the caller's next message before that lands, the
+		// history stores two user turns in a row and the model answers the
+		// abandoned one first — the caller hears the sentence it interrupted.
+		if previous != nil {
+			select {
+			case <-previous:
+			case <-time.After(turnSettleTimeout):
+				s.log.Warn("previous turn did not settle", "timeout", turnSettleTimeout)
+			}
+		}
+		if ctx.Err() != nil {
+			// A second barge-in landed while waiting: the reply this turn owns
+			// was cancelled before it began.
+			return
+		}
 		sink := &turnSink{s: s, id: id}
 		started := time.Now()
 		err := run(ctx, sink)
@@ -518,7 +554,6 @@ func (s *session) startTurn(run func(context.Context, Sink) error) {
 				_ = sink.TurnComplete(ctx)
 			}
 		}
-		cancel()
 		s.clearTurn(id)
 	}()
 }

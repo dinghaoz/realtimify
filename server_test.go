@@ -419,6 +419,176 @@ func TestServerVADBargesInOnSpeech(t *testing.T) {
 	}
 }
 
+// bargeVADEngine streams one long reply and reports a partial only after the
+// test queues one, so the test controls when recognition "hears" the caller.
+type bargeVADEngine struct {
+	started   chan struct{}
+	committed chan struct{}
+	release   chan struct{}
+
+	mu          sync.Mutex
+	nextPartial string
+	cancelled   bool
+}
+
+func newBargeVADEngine() *bargeVADEngine {
+	return &bargeVADEngine{
+		started:   make(chan struct{}),
+		committed: make(chan struct{}, 2),
+		release:   make(chan struct{}),
+	}
+}
+
+func (e *bargeVADEngine) PushAudio(ctx context.Context, _ []byte, sink Sink) error {
+	e.mu.Lock()
+	text := e.nextPartial
+	e.nextPartial = ""
+	e.mu.Unlock()
+	if text == "" {
+		return nil
+	}
+	return sink.UserTranscription(ctx, text, false)
+}
+
+func (e *bargeVADEngine) CommitUserTurn(context.Context, Sink) (string, error) {
+	select {
+	case e.committed <- struct{}{}:
+	default:
+	}
+	return "", nil
+}
+
+func (e *bargeVADEngine) Respond(ctx context.Context, _ string, sink Sink) error {
+	close(e.started)
+	if err := sink.Audio(ctx, make([]byte, 960)); err != nil {
+		return err
+	}
+	select {
+	case <-e.release:
+		return sink.TurnComplete(ctx)
+	case <-ctx.Done():
+		e.mu.Lock()
+		e.cancelled = true
+		e.mu.Unlock()
+		return ctx.Err()
+	}
+}
+
+func (e *bargeVADEngine) SubmitToolResults(context.Context, []FunctionResponse, Sink) error {
+	return nil
+}
+func (e *bargeVADEngine) UpdateTools(context.Context, []Tool) error { return nil }
+func (e *bargeVADEngine) Close() error                              { return nil }
+func (e *bargeVADEngine) ReportsPartials() bool                     { return true }
+
+func (e *bargeVADEngine) queuePartial(text string) {
+	e.mu.Lock()
+	e.nextPartial = text
+	e.mu.Unlock()
+}
+
+func (e *bargeVADEngine) wasCancelled() bool {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.cancelled
+}
+
+func newBargeServer(t *testing.T, engine Engine) *httptest.Server {
+	t.Helper()
+	srv := &Server{
+		Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
+		Engine: func(context.Context, *Setup) (Engine, error) { return engine, nil },
+	}
+	ts := httptest.NewServer(srv)
+	t.Cleanup(ts.Close)
+	return ts
+}
+
+// startHeldReply starts one assistant reply and waits until its first audio
+// frame is audible, which is when the endpointer raises its barge-in bar.
+func startHeldReply(t *testing.T, c *websocket.Conn, engine *bargeVADEngine) {
+	t.Helper()
+	require.NoError(t, c.WriteJSON(ClientEvent{ClientContent: &ClientContent{
+		Turns:        []Content{{Role: "user", Parts: []Part{{Text: "讲个故事"}}}},
+		TurnComplete: true,
+	}}))
+	select {
+	case <-engine.started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("the reply never started")
+	}
+	for {
+		ev := readEvent(t, c)
+		if sc := ev.ServerContent; sc != nil && sc.ModelTurn != nil {
+			return
+		}
+	}
+}
+
+// TestServerConfirmsBargeInByRecognition: energy opens a barge candidate over
+// the reply, but the interruption waits for a recognized word. Until then the
+// caller may still be a cough.
+func TestServerConfirmsBargeInByRecognition(t *testing.T) {
+	engine := newBargeVADEngine()
+	c := dial(t, newBargeServer(t, engine), "", nil)
+	setupSession(t, c)
+	startHeldReply(t, c, engine)
+
+	// 600 ms of speech: 15 frames of echo calibration, then the 12-frame bar.
+	sendPCM(t, c, speechFrames(30, 0.1))
+	time.Sleep(200 * time.Millisecond)
+	require.False(t, engine.wasCancelled(), "energy alone must not interrupt the reply")
+
+	engine.queuePartial("你好")
+	sendPCM(t, c, speechFrames(1, 0.1))
+
+	require.NoError(t, c.SetReadDeadline(time.Now().Add(2*time.Second)))
+	for {
+		var ev ServerEvent
+		require.NoError(t, c.ReadJSON(&ev), "recognition never confirmed the barge-in")
+		if sc := ev.ServerContent; sc != nil && sc.Interrupted {
+			require.Eventually(t, engine.wasCancelled, time.Second, 10*time.Millisecond)
+			return
+		}
+	}
+}
+
+// TestServerDropsABargeCandidateRecognitionNeverConfirmed: the candidate was
+// room noise. The reply must keep playing, and the empty finalization must not
+// close the turn with a stray turnComplete.
+func TestServerDropsABargeCandidateRecognitionNeverConfirmed(t *testing.T) {
+	engine := newBargeVADEngine()
+	c := dial(t, newBargeServer(t, engine), "", nil)
+	setupSession(t, c)
+	startHeldReply(t, c, engine)
+
+	// Speech opens the candidate; no partial ever follows. The 1.6 s hangover
+	// then finalizes it.
+	sendPCM(t, c, speechFrames(30, 0.1))
+	sendPCM(t, c, silenceFrames(80))
+
+	select {
+	case <-engine.committed:
+	case <-time.After(2 * time.Second):
+		t.Fatal("the candidate was never finalized")
+	}
+	time.Sleep(100 * time.Millisecond)
+	require.False(t, engine.wasCancelled(), "a noise candidate must not cancel the reply")
+
+	close(engine.release)
+	for {
+		ev := readEvent(t, c)
+		sc := ev.ServerContent
+		if sc == nil {
+			continue
+		}
+		require.False(t, sc.Interrupted, "a noise candidate must not interrupt the reply")
+		if sc.TurnComplete {
+			return
+		}
+	}
+}
+
 // TestServerIgnoresALateClientEnd: a client streaming without activity markers
 // may still send audioStreamEnd. The VAD already committed and answered the
 // utterance, so the late end must not commit an empty turn of its own — that

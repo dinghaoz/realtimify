@@ -70,6 +70,14 @@ server can serve sessions in different languages or voices. Providers keep
 their own defaults; a per-call value wins over the provider field, which in turn
 wins over the vendor default.
 
+Two optional engine capabilities let the server make better turn decisions
+without changing the protocol. `StreamingRecognizer` (`ReportsPartials`) says
+recognition reports words while the caller is still speaking, which confirms a
+barge-in by recognition rather than by energy. `PendingToolCalls`
+(`HasPendingToolCalls`) lets the server drop a `toolResponse` that answers no
+open call instead of interrupting the reply in progress. An engine that does not
+implement them keeps the simpler behavior.
+
 A provider is ~20 lines. Speech synthesis, for example:
 
 ```go
@@ -94,7 +102,10 @@ The turn loop is provider-agnostic:
   call is dropped instead of interrupting the reply in progress;
 - `activityStart` during playback emits `interrupted` and stops synthesis;
   with server-side VAD the same happens when the caller simply talks over the
-  reply — the client does not have to announce it;
+  reply — the client does not have to announce it. When the engine streams
+  recognition (`Pipeline` with an ASR), energy only *arms* a barge candidate:
+  the reply is interrupted on the first recognized word, and a candidate that
+  turns out to be room noise is discarded while the reply keeps playing;
 - an utterance's closing transcript is produced **off** the socket reader, with
   a 2 s budget (`Server.UserTurnFinalizeTimeout`), so a slow recognizer never
   stalls the microphone stream. A final

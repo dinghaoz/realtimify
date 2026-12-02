@@ -102,6 +102,17 @@ type PendingToolCalls interface {
 	HasPendingToolCalls() bool
 }
 
+// StreamingRecognizer is an optional engine capability: recognition runs while
+// the caller is still speaking, so Sink.UserTranscription reports partial lines
+// (final=false). When the engine has it, the server confirms a barge-in with
+// the first recognized word instead of with energy alone: a cough that opens an
+// energy turn is discarded once recognition finds no words, and the reply keeps
+// playing. An engine without partials keeps the immediate, energy-only
+// interruption.
+type StreamingRecognizer interface {
+	ReportsPartials() bool
+}
+
 type errString string
 
 func (e errString) Error() string { return string(e) }

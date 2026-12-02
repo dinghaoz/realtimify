@@ -219,6 +219,13 @@ func (p *Pipeline) HasPendingToolCalls() bool {
 	return len(p.pending) > 0
 }
 
+// ReportsPartials reports that a configured streaming recognizer reports words
+// while the caller is still speaking, which is what lets the server confirm a
+// barge-in by recognition instead of by energy.
+func (p *Pipeline) ReportsPartials() bool {
+	return p.cfg.ASR != nil
+}
+
 // SubmitToolResults resumes the turn after the client ran its functions.
 func (p *Pipeline) SubmitToolResults(ctx context.Context, results []FunctionResponse, sink Sink) error {
 	p.mu.Lock()

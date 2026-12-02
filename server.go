@@ -177,6 +177,14 @@ type session struct {
 	// them: a newer utterance, a barge-in, a text turn. A commit that was
 	// overtaken reports its transcript but does not start a reply.
 	commitSeq uint64
+	// partials records that the engine streams recognition while the caller is
+	// still speaking, so a barge-in can be confirmed by a word instead of by
+	// energy alone.
+	partials bool
+	// bargePending is set when the server's VAD opened a turn over a live reply
+	// and recognition has not confirmed speech yet. Until it does, the reply
+	// keeps playing and the candidate may still turn out to be room noise.
+	bargePending bool
 
 	// ep detects the caller's utterance boundaries. It is nil when the server
 	// is configured for client-driven boundaries only.
@@ -289,6 +297,9 @@ func (s *session) handleSetup(setup *Setup) bool {
 	s.mu.Lock()
 	s.engine = engine
 	s.setup = setup
+	if r, ok := engine.(StreamingRecognizer); ok && r.ReportsPartials() {
+		s.partials = true
+	}
 	s.mu.Unlock()
 
 	if err := s.send(ServerEvent{SetupComplete: &struct{}{}}); err != nil {
@@ -368,8 +379,13 @@ func (s *session) pushAudio(engine Engine, pcm []byte) {
 		switch ev.Kind {
 		case EndpointStart:
 			// Speech over the assistant is a barge-in: stop the reply before
-			// its audio can catch up with the caller.
-			s.interrupt()
+			// its audio can catch up with the caller. Energy alone cannot
+			// tell a cough from a caller, so when recognition streams
+			// partials the turn only arms here; the reply is interrupted
+			// once a recognized word proves the caller is talking.
+			if !s.armBarge() {
+				s.interrupt()
+			}
 		case EndpointAudio:
 			s.forwardAudio(engine, ev.PCM)
 		case EndpointEnd:
@@ -385,6 +401,36 @@ func (s *session) forwardAudio(engine Engine, pcm []byte) {
 		// utterance commits empty, which the caller already handles.
 		s.log.Warn("push audio", "err", err)
 	}
+}
+
+// armBarge holds the interruption of a live turn until recognition proves the
+// caller is speaking. It reports whether the caller's speech has to be
+// confirmed first; engines that do not stream partials never arm and keep the
+// immediate barge-in.
+func (s *session) armBarge() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.partials || s.turn == nil {
+		return false
+	}
+	s.bargePending = true
+	return true
+}
+
+// confirmBarge turns an armed barge candidate into a real interruption. It is
+// called by the sink on the first recognized word of the utterance: energy
+// opened the candidate, recognition decides whether there is a caller behind it.
+func (s *session) confirmBarge() {
+	s.mu.Lock()
+	armed := s.bargePending
+	s.bargePending = false
+	live := s.turn != nil
+	s.mu.Unlock()
+	if !armed || !live {
+		return
+	}
+	s.log.Info("barge-in confirmed by recognition")
+	s.interrupt()
 }
 
 // replyState reports what the endpointer needs to know about the assistant:
@@ -424,13 +470,16 @@ func (s *session) commitUserTurn() {
 		return
 	}
 	s.mu.Lock()
+	// A barge candidate the recognizer never confirmed is noise, not a turn.
+	candidate := s.bargePending
+	s.bargePending = false
 	s.commitSeq++
 	seq := s.commitSeq
 	s.mu.Unlock()
-	go s.finishUserTurn(engine, seq)
+	go s.finishUserTurn(engine, seq, candidate)
 }
 
-func (s *session) finishUserTurn(engine Engine, seq uint64) {
+func (s *session) finishUserTurn(engine Engine, seq uint64, candidate bool) {
 	ctx, cancel := context.WithTimeout(s.ctx, s.srv.finalizeTimeout())
 	defer cancel()
 	started := time.Now()
@@ -440,6 +489,13 @@ func (s *session) finishUserTurn(engine Engine, seq uint64) {
 	}
 	text = strings.TrimSpace(text)
 	if text == "" {
+		if candidate {
+			// The VAD opened this over the reply, but recognition heard nothing:
+			// room noise. The reply must keep playing, and a turnComplete here
+			// would close the client's state for a turn nobody took.
+			s.log.Info("barge candidate was noise", "ms", time.Since(started).Milliseconds())
+			return
+		}
 		s.log.Info("user turn empty", "ms", time.Since(started).Milliseconds())
 		// Nothing was recognized (a cough, a barge-in the recognizer dropped).
 		// The client already ended its utterance and is waiting for the turn to
@@ -649,8 +705,10 @@ func (s *session) interrupt() {
 	turn := s.turn
 	s.turn = nil
 	// The caller started talking again: a turn still finalizing for the
-	// previous utterance must not answer over this one.
+	// previous utterance must not answer over this one, and a barge candidate
+	// still waiting for recognition is moot once the reply is gone.
 	s.commitSeq++
+	s.bargePending = false
 	s.mu.Unlock()
 	if turn == nil {
 		return
@@ -722,6 +780,11 @@ type turnSink struct {
 }
 
 func (t *turnSink) UserTranscription(ctx context.Context, text string, final bool) error {
+	if !final && text != "" {
+		// Recognition heard words: if energy only armed a barge candidate, this
+		// is the caller actually talking, and the reply is interrupted now.
+		t.s.confirmBarge()
+	}
 	// The user's transcription is session-level, not playback, so it does not
 	// depend on turn identity. final is carried by the client's own utterance
 	// boundary; Gemini has no "final" bit on the frame.

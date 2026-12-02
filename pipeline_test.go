@@ -728,6 +728,14 @@ func TestPipelineReportsPendingToolCalls(t *testing.T) {
 	require.False(t, p.HasPendingToolCalls(), "consumed results close the call")
 }
 
+// TestPipelineReportsPartialsOnlyWithASTreamingRecognizer: the barge gate
+// depends on the ASR stage actually streaming words; without one the server
+// must keep the energy-only interruption.
+func TestPipelineReportsPartialsOnlyWithASTreamingRecognizer(t *testing.T) {
+	require.False(t, NewPipeline(Config{}).ReportsPartials())
+	require.True(t, NewPipeline(Config{ASR: &fakeASRFactory{}}).ReportsPartials())
+}
+
 // TestPipelineCloseClosesTheTTS: a provider may hold a warm vendor connection
 // (Volcengine TTS does); the session's engine close has to release it.
 func TestPipelineCloseClosesTheTTS(t *testing.T) {

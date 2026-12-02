@@ -194,6 +194,22 @@ func TestPipelineDropsABrokenASRStream(t *testing.T) {
 	require.Equal(t, 2, factory.opened)
 }
 
+// TestPipelineCloseReleasesTheRecognitionStream: a session teardown mid-utterance
+// has to close the vendor socket, or the connection leaks for every dropped call.
+func TestPipelineCloseReleasesTheRecognitionStream(t *testing.T) {
+	factory := &fakeASRFactory{}
+	p := NewPipeline(Config{ASR: factory})
+	require.NoError(t, p.PushAudio(context.Background(), []byte{1}, &recordingSink{}))
+	require.NotNil(t, factory.session)
+
+	require.NoError(t, p.Close())
+	require.True(t, factory.session.closed)
+	require.NoError(t, p.Close(), "Close must be idempotent")
+
+	// A pipeline with no recognizer has nothing to release.
+	require.NoError(t, NewPipeline(Config{}).Close())
+}
+
 func TestBytePlusASRFraming(t *testing.T) {
 	var (
 		mu       sync.Mutex
@@ -428,6 +444,45 @@ func TestPipelineDropsABargedInTurnThatSaidNothing(t *testing.T) {
 	cancel()
 	require.ErrorIs(t, p.Respond(ctx, "介绍一下北京的冬天", sink), context.Canceled)
 	require.Len(t, p.history, 1, "nothing was said, so there is no assistant turn")
+}
+
+// TestBytePlusTTSTruncatedStreamIsAnError: a response that ends between JSON
+// documents without the finish code was cut short; reporting success would
+// truncate the clause silently.
+func TestBytePlusTTSTruncatedStreamIsAnError(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = io.WriteString(w, `{"code":0,"data":"AQID"}`)
+		// No finish document: the connection simply ends.
+	}))
+	t.Cleanup(srv.Close)
+
+	tts := &BytePlusTTS{APIKey: "k", URL: srv.URL}
+	err := tts.Speak(context.Background(), "你好", TTSOptions{}, func([]byte) error { return nil })
+	require.ErrorContains(t, err, "without a finish document")
+}
+
+// TestPipelineFillsMissingToolResultIDs: Gemini clients are not required to
+// echo the function-call id, while an OpenAI-compatible backend rejects a tool
+// message without tool_call_id.
+func TestPipelineFillsMissingToolResultIDs(t *testing.T) {
+	llm := &fakeLLM{
+		fragments: []string{"稍等。"},
+		toolCalls: []FunctionCall{{ID: "call_7", Name: "book", Args: json.RawMessage(`{"hour":15}`)}},
+	}
+	p := NewPipeline(Config{LLM: llm})
+	sink := &recordingSink{}
+	ctx := context.Background()
+
+	require.NoError(t, p.Respond(ctx, "订会议室", sink))
+	llm.toolCalls = nil
+	llm.fragments = []string{"订好了。"}
+	require.NoError(t, p.SubmitToolResults(ctx, []FunctionResponse{{
+		Name: "book", Response: json.RawMessage(`{"ok":true}`),
+	}}, sink))
+
+	results := llm.lastReq.History[2].ToolResults
+	require.Len(t, results, 1)
+	require.Equal(t, "call_7", results[0].ID, "the id of the pending call must be restored")
 }
 
 // --- fakes ---

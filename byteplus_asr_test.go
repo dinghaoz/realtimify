@@ -99,6 +99,31 @@ func TestBytePlusASRLastFrameWithoutTextEndsTheTurn(t *testing.T) {
 		"the final frame ends the turn instead of waiting for a partial that will not change")
 }
 
+// TestBytePlusASRSocketDeathMidUtteranceIsAnError: when the vendor drops the
+// stream while the user is still speaking, Finish used to return the newest
+// partial as a complete transcript with a nil error — the rest of the sentence
+// vanished silently.
+func TestBytePlusASRSocketDeathMidUtteranceIsAnError(t *testing.T) {
+	asr := fakeSAUCServer(t, func(conn *websocket.Conn) {
+		_ = conn.WriteMessage(websocket.BinaryMessage,
+			saucFrame(saucTypeServer, 0, saucSerialization, 0, []byte(`{"result":{"text":"你好"}}`)))
+		_ = conn.Close() // the vendor goes away before the definite frame
+	})
+
+	handle, err := asr.Open(context.Background(), ASROptions{}, nil)
+	require.NoError(t, err)
+	session := handle.(*ASRSession)
+	t.Cleanup(func() { _ = session.Close() })
+	// The push may already fail on the closed socket; the transcript is what
+	// this test is about.
+	_ = session.Push(context.Background(), []byte("audio"))
+	require.Eventually(t, func() bool { return session.Err() != nil }, 2*time.Second, 10*time.Millisecond)
+
+	text, err := session.Finish(context.Background())
+	require.Error(t, err, "a dead socket is not a transcript")
+	require.Equal(t, "你好", text, "the newest partial is still the best answer")
+}
+
 // TestBytePlusASRErrorFrameKeepsTheVendorMessage: error frames carry a code
 // before the payload length; reading the code as a length used to replace the
 // vendor's message with a framing error.

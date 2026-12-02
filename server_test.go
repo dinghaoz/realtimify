@@ -320,3 +320,18 @@ func TestWireShapes(t *testing.T) {
 			ev.Setup.GenerationConfig.SpeechConfig.VoiceConfig.PrebuiltVoiceConfig.VoiceName)
 	})
 }
+
+// TestNewHandleIsURLSafeAndUnique: the handle travels in JSON as a tool-call
+// label; two calls in one session must not share one.
+func TestNewHandleIsURLSafeAndUnique(t *testing.T) {
+	seen := make(map[string]bool)
+	for i := 0; i < 64; i++ {
+		h := newHandle()
+		require.NotEmpty(t, h)
+		require.NotContains(t, h, "=")
+		require.NotContains(t, h, "+")
+		require.NotContains(t, h, "/")
+		require.False(t, seen[h], "handles must not repeat")
+		seen[h] = true
+	}
+}

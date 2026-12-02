@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 )
@@ -144,6 +145,48 @@ data: [DONE]
 	require.Equal(t, "call_2", result.ToolCalls[1].ID)
 	require.Equal(t, "time", result.ToolCalls[1].Name)
 	require.JSONEq(t, `{}`, string(result.ToolCalls[1].Args))
+}
+
+// TestOpenAIStopsReadingAtDone: the [DONE] sentinel ends the stream even when
+// the gateway keeps the chunked body open. A `continue` here made Stream block
+// until the server closed the connection — the whole reply was already read,
+// so the turn just sat there.
+func TestOpenAIStopsReadingAtDone(t *testing.T) {
+	release := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, "data: {\"choices\":[{\"delta\":{\"content\":\"好\"}}]}\n\ndata: [DONE]\n\n")
+		if flusher, ok := w.(http.Flusher); ok {
+			flusher.Flush()
+		}
+		select {
+		case <-release:
+		case <-r.Context().Done():
+		}
+	}))
+	t.Cleanup(func() {
+		close(release)
+		srv.Close()
+	})
+	llm := &OpenAILLM{BaseURL: srv.URL + "/", APIKey: "key", Model: "model", HTTP: srv.Client()}
+
+	type outcome struct {
+		res LLMResult
+		err error
+	}
+	done := make(chan outcome, 1)
+	go func() {
+		res, err := llm.Stream(context.Background(), LLMRequest{Prompt: "hi"}, nil)
+		done <- outcome{res: res, err: err}
+	}()
+
+	select {
+	case got := <-done:
+		require.NoError(t, got.err)
+		require.Equal(t, "好", got.res.Text)
+	case <-time.After(3 * time.Second):
+		t.Fatal("Stream waited for the body to end instead of stopping at [DONE]")
+	}
 }
 
 func TestOpenAIHTTPErrorIncludesTheBody(t *testing.T) {

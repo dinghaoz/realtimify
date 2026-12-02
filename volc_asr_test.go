@@ -32,10 +32,11 @@ type fakeASRServer struct {
 }
 
 type asrPacket struct {
-	msgType byte
-	flags   byte
-	seq     int32
-	body    []byte
+	msgType       byte
+	flags         byte
+	serialization byte
+	seq           int32
+	body          []byte
 }
 
 func (f *fakeASRServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -90,7 +91,7 @@ func decodeASRClientFrame(b []byte) (asrPacket, error) {
 	if len(b) < 4 {
 		return asrPacket{}, errors.New("frame too short")
 	}
-	p := asrPacket{msgType: b[1] >> 4, flags: b[1] & 0x0f}
+	p := asrPacket{msgType: b[1] >> 4, flags: b[1] & 0x0f, serialization: b[2] >> 4}
 	compression := b[2] & 0x0f
 	rest := b[4:]
 	if p.flags&(volcFlagPositiveSeq|volcFlagNegativeSeq) != 0 {
@@ -199,6 +200,14 @@ func TestVolcASRHoldsOnePacketBack(t *testing.T) {
 	require.Equal(t, []byte("three"), packets[3].body)
 	require.Equal(t, int32(-4), packets[3].seq)
 	require.NotZero(t, packets[3].flags&volcFlagNegativeSeq)
+
+	// The setup packet is JSON; audio-only packets are raw PCM. Marking audio
+	// as JSON makes a spec-following server try to decode the samples.
+	require.Equal(t, byte(volcSerializationJSON), packets[0].serialization)
+	for _, packet := range packets[1:] {
+		require.Equal(t, byte(volcSerializationNone), packet.serialization,
+			"audio packet %v must not claim a serialization", packet.seq)
+	}
 }
 
 // TestVolcASRReportsChangedPartialsOnly: the same hypothesis arriving twice is

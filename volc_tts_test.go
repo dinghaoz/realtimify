@@ -3,6 +3,7 @@ package realtimify
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"errors"
 	"net/http"
 	"net/http/httptest"
@@ -226,4 +227,73 @@ func TestVolcTTSSessionFailDropsTheConnection(t *testing.T) {
 func TestVolcTTSRequiresCredentials(t *testing.T) {
 	err := (&VolcTTS{}).Speak(context.Background(), "你好。", TTSOptions{}, func([]byte) error { return nil })
 	require.ErrorContains(t, err, "appid/access token is empty")
+}
+
+// volcErrorFrame builds the vendor's error envelope: message type 0b1111, the
+// code, the message length, then the message.
+func volcErrorFrame(code uint32, message string) []byte {
+	var buf bytes.Buffer
+	buf.Write([]byte{0x11, volcMsgError << 4, 0x00, 0x00})
+	_ = binary.Write(&buf, binary.BigEndian, code)
+	_ = binary.Write(&buf, binary.BigEndian, uint32(len(message)))
+	buf.WriteString(message)
+	return buf.Bytes()
+}
+
+// TestParseVolcMessageKeepsTheErrorCodeAndMessage: the error envelope is
+// code + length + message. Reading the message bytes as a payload length
+// replaced every vendor error with a framing error.
+func TestParseVolcMessageKeepsTheErrorCodeAndMessage(t *testing.T) {
+	msg, err := parseVolcMessage(volcErrorFrame(45000001, "quota exceeded"))
+	require.NoError(t, err)
+	require.Equal(t, byte(volcMsgError), msg.msgType)
+	require.Equal(t, uint32(45000001), msg.errorCode)
+	require.Equal(t, "quota exceeded", string(msg.payload))
+}
+
+// TestVolcTTSSurfacesVendorError runs the same envelope through Speak: the
+// caller must see the vendor's code and message.
+func TestVolcTTSSurfacesVendorError(t *testing.T) {
+	var upgrader websocket.Upgrader
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		c, err := upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer func() { _ = c.Close() }()
+		for {
+			_, data, err := c.ReadMessage()
+			if err != nil {
+				return
+			}
+			msg, err := parseVolcMessage(data)
+			if err != nil {
+				return
+			}
+			switch msg.event {
+			case volcEventStartConnection:
+				_ = writeFakeTTSEvent(c, volcEventConnectionStart, "", nil)
+			case volcEventStartSession:
+				_ = c.WriteMessage(websocket.BinaryMessage, volcErrorFrame(45000001, "quota exceeded"))
+				return
+			}
+		}
+	}))
+	t.Cleanup(ts.Close)
+
+	tts := &VolcTTS{AppID: "app", AccessKey: "token", Voice: "voice",
+		Endpoint: "ws" + strings.TrimPrefix(ts.URL, "http")}
+	err := tts.Speak(context.Background(), "你好。", TTSOptions{}, func([]byte) error { return nil })
+	require.ErrorContains(t, err, "45000001")
+	require.ErrorContains(t, err, "quota exceeded")
+}
+
+// TestVolcParsersRejectABadHeaderLength: the header word count is vendor input;
+// a frame that declares more header than it carries used to panic on the slice.
+func TestVolcParsersRejectABadHeaderLength(t *testing.T) {
+	frame := []byte{0x1f, 0x90, 0x10, 0x00} // 15 header words in a 4-byte frame
+	_, err := parseVolcMessage(frame)
+	require.Error(t, err)
+	_, _, _, _, err = parseVolcASRResponse(frame)
+	require.Error(t, err)
 }

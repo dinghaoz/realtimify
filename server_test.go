@@ -535,6 +535,146 @@ func TestServerLetsACancelledTurnRecordBeforeTheNextStarts(t *testing.T) {
 		"the next turn must wait for the cancelled one to record what it said")
 }
 
+// slowCommitEngine blocks the recognizer's final pass and counts the audio that
+// still reaches it while the final is stuck.
+type slowCommitEngine struct {
+	mu      sync.Mutex
+	pushed  int
+	started chan struct{}
+	release chan struct{}
+}
+
+func (e *slowCommitEngine) PushAudio(context.Context, []byte, Sink) error {
+	e.mu.Lock()
+	e.pushed++
+	e.mu.Unlock()
+	return nil
+}
+
+func (e *slowCommitEngine) CommitUserTurn(ctx context.Context, sink Sink) (string, error) {
+	close(e.started)
+	<-e.release
+	const text = "你说了什么"
+	if err := sink.UserTranscription(ctx, text, true); err != nil {
+		return "", err
+	}
+	return text, nil
+}
+
+func (e *slowCommitEngine) Respond(ctx context.Context, text string, sink Sink) error {
+	if err := sink.AssistantTranscription(ctx, "回答:"+text); err != nil {
+		return err
+	}
+	if err := sink.Audio(ctx, make([]byte, 480)); err != nil {
+		return err
+	}
+	return sink.TurnComplete(ctx)
+}
+
+func (e *slowCommitEngine) SubmitToolResults(context.Context, []FunctionResponse, Sink) error {
+	return nil
+}
+func (e *slowCommitEngine) UpdateTools(context.Context, []Tool) error { return nil }
+func (e *slowCommitEngine) Close() error                              { return nil }
+
+func (e *slowCommitEngine) pushes() int {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.pushed
+}
+
+func newSlowCommitServer(t *testing.T) (*slowCommitEngine, *httptest.Server) {
+	t.Helper()
+	engine := &slowCommitEngine{started: make(chan struct{}), release: make(chan struct{})}
+	srv := &Server{
+		Logger:          slog.New(slog.NewTextHandler(io.Discard, nil)),
+		DisableEndpoint: true,
+		Engine:          func(context.Context, *Setup) (Engine, error) { return engine, nil },
+	}
+	ts := httptest.NewServer(srv)
+	t.Cleanup(ts.Close)
+	return engine, ts
+}
+
+// TestServerKeepsReadingWhileTheTurnFinalizes: a stalled recognizer final must
+// not hold the microphone stream. The reader keeps feeding the engine, and the
+// committed turn still answers once the vendor comes back.
+func TestServerKeepsReadingWhileTheTurnFinalizes(t *testing.T) {
+	engine, ts := newSlowCommitServer(t)
+	c := dial(t, ts, "", nil)
+	setupSession(t, c)
+
+	require.NoError(t, c.WriteJSON(ClientEvent{RealtimeInput: &RealtimeInput{ActivityStart: &struct{}{}}}))
+	sendPCM(t, c, make([]byte, 320))
+	require.NoError(t, c.WriteJSON(ClientEvent{RealtimeInput: &RealtimeInput{ActivityEnd: &struct{}{}}}))
+
+	select {
+	case <-engine.started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("the commit never started")
+	}
+	before := engine.pushes()
+
+	// The caller keeps streaming while the final is stuck.
+	sendPCM(t, c, make([]byte, 320))
+	require.Eventually(t, func() bool { return engine.pushes() > before }, time.Second, 10*time.Millisecond,
+		"audio must reach the engine while the recognizer finalizes")
+
+	close(engine.release)
+	for {
+		ev := readEvent(t, c)
+		if sc := ev.ServerContent; sc != nil && sc.TurnComplete {
+			return
+		}
+	}
+}
+
+// TestServerDropsTheReplyOfASupersededCommit: the caller starts a new utterance
+// while the previous final is still in flight. The transcript is delivered, but
+// the reply would answer an utterance the caller has already moved past.
+func TestServerDropsTheReplyOfASupersededCommit(t *testing.T) {
+	engine, ts := newSlowCommitServer(t)
+	c := dial(t, ts, "", nil)
+	setupSession(t, c)
+
+	require.NoError(t, c.WriteJSON(ClientEvent{RealtimeInput: &RealtimeInput{ActivityStart: &struct{}{}}}))
+	sendPCM(t, c, make([]byte, 320))
+	require.NoError(t, c.WriteJSON(ClientEvent{RealtimeInput: &RealtimeInput{ActivityEnd: &struct{}{}}}))
+	select {
+	case <-engine.started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("the commit never started")
+	}
+	before := engine.pushes()
+
+	// The caller starts talking again. The frame after it proves the reader
+	// processed the new utterance before we release the final.
+	require.NoError(t, c.WriteJSON(ClientEvent{RealtimeInput: &RealtimeInput{ActivityStart: &struct{}{}}}))
+	sendPCM(t, c, make([]byte, 320))
+	require.Eventually(t, func() bool { return engine.pushes() > before }, time.Second, 10*time.Millisecond)
+
+	close(engine.release)
+
+	// The late final is still reported as the user's transcript...
+	sawTranscript := false
+	require.NoError(t, c.SetReadDeadline(time.Now().Add(300*time.Millisecond)))
+	for {
+		var ev ServerEvent
+		if err := c.ReadJSON(&ev); err != nil {
+			break
+		}
+		if sc := ev.ServerContent; sc != nil {
+			if sc.InputTranscription != nil && sc.InputTranscription.Text == "你说了什么" {
+				sawTranscript = true
+			}
+			require.Nil(t, sc.OutputTranscription, "a superseded turn must not speak")
+			require.Nil(t, sc.ModelTurn, "a superseded turn must not carry audio")
+			require.False(t, sc.TurnComplete, "a superseded turn must not complete")
+		}
+	}
+	require.True(t, sawTranscript, "the final transcript still belongs to the caller")
+}
+
 // TestNewHandleIsURLSafeAndUnique: the handle travels in JSON as a tool-call
 // label; two calls in one session must not share one.
 func TestNewHandleIsURLSafeAndUnique(t *testing.T) {

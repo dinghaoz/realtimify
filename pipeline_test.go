@@ -601,6 +601,74 @@ func TestPipelineRecordsASpokenReplyWhenTheVendorFails(t *testing.T) {
 	}, p.history)
 }
 
+// TestPipelineCommitsThePartialWhenTheFinalizerFails: a final pass that errors
+// or times out has one useful transcript left — the line the caller already saw.
+// Committing it beats discarding a turn the caller knows they spoke.
+func TestPipelineCommitsThePartialWhenTheFinalizerFails(t *testing.T) {
+	asr := &fakeASRFactory{}
+	p := NewPipeline(Config{ASR: asr})
+	sink := &fragmentSink{}
+	ctx := context.Background()
+
+	require.NoError(t, p.PushAudio(ctx, []byte{1}, sink))
+	require.NoError(t, asr.session.partial("你好，今天"))
+	asr.session.finish = func(context.Context) (string, error) {
+		return "", errors.New("final timed out")
+	}
+
+	text, err := p.CommitUserTurn(ctx, sink)
+	require.NoError(t, err)
+	require.Equal(t, "你好，今天", text)
+	require.Equal(t, []string{"你好，今天"}, sink.fragments, "the running line is not resent")
+}
+
+// TestPipelineKeepsTranscriptStatePerUtterance: the final of an utterance can
+// arrive after the next one has already started streaming. The two transcripts
+// need separate delta state, or the late final resets the new utterance's line
+// and the client appends it twice.
+func TestPipelineKeepsTranscriptStatePerUtterance(t *testing.T) {
+	asr := &fakeASRFactory{}
+	p := NewPipeline(Config{ASR: asr})
+	sink := &fragmentSink{}
+	ctx := context.Background()
+
+	// Utterance A opens, then starts finalizing on its own goroutine.
+	require.NoError(t, p.PushAudio(ctx, []byte{1}, sink))
+	first := asr.session
+	finishing := make(chan struct{})
+	release := make(chan struct{})
+	first.finish = func(context.Context) (string, error) {
+		close(finishing)
+		<-release
+		return "第一句", nil
+	}
+	type final struct {
+		text string
+		err  error
+	}
+	finalA := make(chan final, 1)
+	go func() {
+		text, err := p.CommitUserTurn(ctx, sink)
+		finalA <- final{text: text, err: err}
+	}()
+	<-finishing
+
+	// Utterance B is already streaming while A's final is in flight.
+	require.NoError(t, p.PushAudio(ctx, []byte{2}, sink))
+	second := asr.session
+	require.NotSame(t, first, second)
+	require.NoError(t, second.partial("第二"))
+
+	close(release)
+	got := <-finalA
+	require.NoError(t, got.err)
+	require.Equal(t, "第一句", got.text)
+
+	require.NoError(t, second.partial("第二句"))
+	require.Equal(t, []string{"第二", "第一句", "句"}, sink.fragments,
+		"B's second partial is a delta of B's own line, not the whole line again")
+}
+
 // TestPipelineCloseClosesTheTTS: a provider may hold a warm vendor connection
 // (Volcengine TTS does); the session's engine close has to release it.
 func TestPipelineCloseClosesTheTTS(t *testing.T) {
@@ -707,6 +775,7 @@ func (f *fakeTTS) Speak(_ context.Context, text string, opts TTSOptions, onPCM f
 type fakeASRFactory struct {
 	opened   int
 	session  *fakeASRSession
+	sessions []*fakeASRSession
 	lastOpts ASROptions
 }
 
@@ -714,13 +783,15 @@ func (f *fakeASRFactory) Open(_ context.Context, opts ASROptions, onPartial func
 	f.opened++
 	f.lastOpts = opts
 	f.session = &fakeASRSession{onPartial: onPartial}
+	f.sessions = append(f.sessions, f.session)
 	return f.session, nil
 }
 
 type fakeASRSession struct {
 	onPartial func(string) error
 	final     string // Finish transcript; empty means "你好呀"
-	pushErr   error  // Push failure, to simulate a broken stream
+	finish    func(context.Context) (string, error)
+	pushErr   error // Push failure, to simulate a broken stream
 	pushed    int
 	closed    bool
 }
@@ -733,7 +804,10 @@ func (s *fakeASRSession) Push(_ context.Context, pcm []byte) error {
 	return nil
 }
 
-func (s *fakeASRSession) Finish(context.Context) (string, error) {
+func (s *fakeASRSession) Finish(ctx context.Context) (string, error) {
+	if s.finish != nil {
+		return s.finish(ctx)
+	}
 	if s.final != "" {
 		return s.final, nil
 	}

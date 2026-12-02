@@ -37,9 +37,10 @@ func TestReportTranscriptSendsFragmentsNotRewrites(t *testing.T) {
 	p := &Pipeline{}
 	sink := &fragmentSink{}
 	ctx := context.Background()
+	turn := &asrTurn{}
 
 	for _, text := range []string{"你好", "你好，今天", "你好，今天天气", "你好，今天天气怎么样？"} {
-		require.NoError(t, p.reportTranscript(ctx, sink, text))
+		require.NoError(t, p.reportTranscript(ctx, turn, sink, text))
 	}
 	require.Equal(t, []string{"你好", "，今天", "天气", "怎么样？"}, sink.fragments)
 
@@ -47,10 +48,10 @@ func TestReportTranscriptSendsFragmentsNotRewrites(t *testing.T) {
 	// line instead of resending it as a fragment (which the page used to
 	// append, duplicating the old words).
 	sink.fragments, sink.replaced = nil, nil
-	p.spoken = ""
-	require.NoError(t, p.reportTranscript(ctx, sink, "今天天汽"))
+	turn.spoken = ""
+	require.NoError(t, p.reportTranscript(ctx, turn, sink, "今天天汽"))
 	require.Equal(t, []string{"今天天汽"}, sink.fragments)
-	require.NoError(t, p.reportTranscript(ctx, sink, "今天天气怎么样？"))
+	require.NoError(t, p.reportTranscript(ctx, turn, sink, "今天天气怎么样？"))
 	require.Equal(t, []string{"今天天汽"}, sink.fragments)
 	require.Equal(t, []string{"今天天气怎么样？"}, sink.replaced)
 }

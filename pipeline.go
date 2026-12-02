@@ -27,9 +27,15 @@ type Pipeline struct {
 	pending  []FunctionCall // tool calls awaiting client results
 
 	asrMu sync.Mutex
-	asr   ASRSessionHandle
-	// spoken is the transcript already reported to the client, so running
-	// transcripts are turned into deltas.
+	asr   *asrTurn
+}
+
+// asrTurn is one utterance's recognition stream plus the part of its running
+// transcript the client has already seen. The state belongs to the utterance,
+// not the pipeline: an utterance can still be finalizing while the next one is
+// already streaming, and the two must not overwrite each other's deltas.
+type asrTurn struct {
+	handle ASRSessionHandle
 	spoken string
 }
 
@@ -54,79 +60,91 @@ func (p *Pipeline) PushAudio(ctx context.Context, pcm16k []byte, sink Sink) erro
 			p.asrMu.Unlock()
 			return errors.New("realtimify: pipeline has no ASR configured")
 		}
+		turn := &asrTurn{}
 		session, err := p.cfg.ASR.Open(ctx, p.cfg.ASROptions, func(text string) error {
-			return p.reportTranscript(ctx, sink, text)
+			return p.reportTranscript(ctx, turn, sink, text)
 		})
 		if err != nil {
 			p.asrMu.Unlock()
 			return err
 		}
-		p.asr = session
-		p.spoken = ""
+		turn.handle = session
+		p.asr = turn
 	}
-	session := p.asr
+	turn := p.asr
 	p.asrMu.Unlock()
-	if err := session.Push(ctx, pcm16k); err != nil {
+	if err := turn.handle.Push(ctx, pcm16k); err != nil {
 		// A stream that failed mid-utterance (vendor error, socket death) would
 		// fail every later push too; drop it so the next frame recognizes into a
 		// fresh stream instead of a dead one.
 		p.asrMu.Lock()
-		if p.asr == session {
+		if p.asr == turn {
 			p.asr = nil
 		}
 		p.asrMu.Unlock()
-		_ = session.Close()
+		_ = turn.handle.Close()
 		return err
 	}
 	return nil
 }
 
 // CommitUserTurn ends the utterance and returns its final transcript.
+//
+// It may run on its own goroutine while the next utterance is already opening;
+// it only touches the turn it took, so the next utterance's running transcript
+// is never reset by a slow final.
 func (p *Pipeline) CommitUserTurn(ctx context.Context, sink Sink) (string, error) {
 	p.asrMu.Lock()
-	session := p.asr
+	turn := p.asr
 	p.asr = nil
 	p.asrMu.Unlock()
-	if session == nil {
+	if turn == nil {
 		return "", nil
 	}
-	defer func() { _ = session.Close() }()
+	defer func() { _ = turn.handle.Close() }()
 
-	text, err := session.Finish(ctx)
+	text, err := turn.handle.Finish(ctx)
 	text = strings.TrimSpace(text)
 	if err != nil && text == "" {
+		// The finalizer failed or ran out of time. What the caller already
+		// heard is the best transcript available; answering it beats dropping
+		// the turn as if nothing was said.
+		if previous := p.spokenOf(turn); previous != "" {
+			return previous, nil
+		}
 		return "", err
 	}
 	// A recognizer's final pass may drop a leading fragment it already showed
 	// as a partial (Volcengine does this when the utterance opens hot). The
 	// caller already saw that text, so keep the fuller line rather than
 	// silently rewriting the turn to its tail.
-	p.asrMu.Lock()
-	previous := p.spoken
-	p.asrMu.Unlock()
+	previous := p.spokenOf(turn)
 	if text == "" || (previous != "" && strings.HasSuffix(previous, text) && len(text) < len(previous)) {
 		text = previous
 	}
 	if text != "" {
-		if err := p.reportTranscript(ctx, sink, text); err != nil {
+		if err := p.reportTranscript(ctx, turn, sink, text); err != nil {
 			return "", err
 		}
 	}
-	p.asrMu.Lock()
-	p.spoken = ""
-	p.asrMu.Unlock()
 	return text, nil
+}
+
+func (p *Pipeline) spokenOf(turn *asrTurn) string {
+	p.asrMu.Lock()
+	defer p.asrMu.Unlock()
+	return turn.spoken
 }
 
 // reportTranscript sends the part of a running transcript the client has not
 // seen. Recognition text can be rewritten in the middle, not just extended; in
 // that case the whole line is resent and the client's own accumulator wins.
-func (p *Pipeline) reportTranscript(ctx context.Context, sink Sink, text string) error {
+func (p *Pipeline) reportTranscript(ctx context.Context, turn *asrTurn, sink Sink, text string) error {
 	p.asrMu.Lock()
-	previous := p.spoken
+	previous := turn.spoken
 	if strings.HasPrefix(text, previous) {
 		delta := text[len(previous):]
-		p.spoken = text
+		turn.spoken = text
 		p.asrMu.Unlock()
 		if delta == "" {
 			return nil
@@ -136,7 +154,7 @@ func (p *Pipeline) reportTranscript(ctx context.Context, sink Sink, text string)
 	// The recognizer revised a word it already reported; appending cannot
 	// express that, so replace the line. Sinks without the capability get the
 	// whole line through the normal channel.
-	p.spoken = text
+	turn.spoken = text
 	p.asrMu.Unlock()
 	if replacer, ok := sink.(TranscriptReplacer); ok {
 		return replacer.UserTranscriptionReplace(ctx, text)
@@ -314,12 +332,12 @@ func (p *Pipeline) effectiveToolsLocked() []Tool {
 // Config belong to the pipeline that wraps them.
 func (p *Pipeline) Close() error {
 	p.asrMu.Lock()
-	session := p.asr
+	turn := p.asr
 	p.asr = nil
 	p.asrMu.Unlock()
 	var errs []error
-	if session != nil {
-		errs = append(errs, session.Close())
+	if turn != nil {
+		errs = append(errs, turn.handle.Close())
 	}
 	if closer, ok := p.cfg.TTS.(io.Closer); ok {
 		errs = append(errs, closer.Close())

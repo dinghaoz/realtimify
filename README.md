@@ -92,6 +92,11 @@ The turn loop is provider-agnostic:
 - `activityStart` during playback emits `interrupted` and stops synthesis;
   with server-side VAD the same happens when the caller simply talks over the
   reply — the client does not have to announce it;
+- an utterance's closing transcript is produced **off** the socket reader, with
+  a 2 s budget, so a slow recognizer never stalls the microphone stream. A final
+  that arrives after the caller has already started the next utterance is still
+  delivered as transcription, but its reply is dropped (it would answer a turn
+  the caller has moved past);
 - running ASR transcripts are reported as `inputTranscription` deltas while the
   user is still speaking. A recognizer that revises an earlier word sends the
   whole line with `replace: true` (a realtimify extension; the Live API's

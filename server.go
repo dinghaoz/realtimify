@@ -161,6 +161,10 @@ type session struct {
 	// cancelled by a barge-in is still recording what it already said, and the
 	// next turn must let that land first or the history order flips.
 	lastDone chan struct{}
+	// commitSeq orders finalizations against everything that can supersede
+	// them: a newer utterance, a barge-in, a text turn. A commit that was
+	// overtaken reports its transcript but does not start a reply.
+	commitSeq uint64
 
 	// ep detects the caller's utterance boundaries. It is nil when the server
 	// is configured for client-driven boundaries only.
@@ -388,27 +392,57 @@ func (s *session) markReplyAudio(id uint64) {
 	s.mu.Unlock()
 }
 
+// userTurnFinalizeTimeout bounds how long a recognizer may take to produce its
+// final line. Past it the turn is committed with the running transcript the
+// caller already heard, so a stalled vendor cannot hold the conversation.
+const userTurnFinalizeTimeout = 2 * time.Second
+
+// commitUserTurn finalizes the current utterance off the reader goroutine. A
+// slow recognizer must not hold the microphone stream: the caller has to be
+// able to barge in and start the next utterance while the final line is still
+// coming.
 func (s *session) commitUserTurn() {
 	engine := s.engineOrNil()
 	if engine == nil {
 		return
 	}
-	text, err := engine.CommitUserTurn(s.ctx, &turnSink{s: s, id: 0})
+	s.mu.Lock()
+	s.commitSeq++
+	seq := s.commitSeq
+	s.mu.Unlock()
+	go s.finishUserTurn(engine, seq)
+}
+
+func (s *session) finishUserTurn(engine Engine, seq uint64) {
+	ctx, cancel := context.WithTimeout(s.ctx, userTurnFinalizeTimeout)
+	defer cancel()
+	started := time.Now()
+	text, err := engine.CommitUserTurn(ctx, &turnSink{s: s, id: 0})
 	if err != nil {
-		s.log.Warn("commit user turn", "err", err)
+		s.log.Warn("commit user turn", "err", err, "ms", time.Since(started).Milliseconds())
 	}
-	if strings.TrimSpace(text) == "" {
-		s.log.Info("user turn empty")
+	text = strings.TrimSpace(text)
+	if text == "" {
+		s.log.Info("user turn empty", "ms", time.Since(started).Milliseconds())
 		// Nothing was recognized (a cough, a barge-in the recognizer dropped).
 		// The client already ended its utterance and is waiting for the turn to
 		// finish; closing it here keeps it from sitting in "thinking" forever.
-		_ = s.send(ServerEvent{ServerContent: &ServerContent{TurnComplete: true}})
+		// It goes through the turn machinery so a caller who has already started
+		// the next utterance does not receive a stray turnComplete.
+		s.startTurnIfCurrent(seq, func(ctx context.Context, sink Sink) error {
+			return sink.TurnComplete(ctx)
+		})
 		return
 	}
-	s.log.Info("user turn", "text", text, "chars", utf8.RuneCountInString(text))
-	s.startTurn(func(ctx context.Context, sink Sink) error {
+	s.log.Info("user turn", "text", text, "chars", utf8.RuneCountInString(text),
+		"ms", time.Since(started).Milliseconds())
+	if !s.startTurnIfCurrent(seq, func(ctx context.Context, sink Sink) error {
 		return engine.Respond(ctx, text, sink)
-	})
+	}) {
+		// The caller spoke again while this turn was finalizing. The transcript
+		// was delivered; the reply would answer an utterance already superseded.
+		s.log.Info("user turn superseded", "text", text)
+	}
 }
 
 func (s *session) handleClientContent(cc *ClientContent) bool {
@@ -507,17 +541,42 @@ const turnSettleTimeout = 2 * time.Second
 // another is still speaking is a barge-in: the old turn is cancelled and the
 // client is told to stop playback.
 func (s *session) startTurn(run func(context.Context, Sink) error) {
-	s.interrupt()
+	s.startTurnAt(0, run)
+}
 
+// startTurnIfCurrent starts a turn only if nothing superseded seq since the
+// utterance was committed: a newer utterance, a barge-in or a text turn wins,
+// and the overtaken commit reports its transcript without answering.
+func (s *session) startTurnIfCurrent(seq uint64, run func(context.Context, Sink) error) bool {
+	return s.startTurnAt(seq, run)
+}
+
+// startTurnAt installs and launches a turn. seq 0 means unconditional.
+func (s *session) startTurnAt(seq uint64, run func(context.Context, Sink) error) bool {
 	ctx, cancel := context.WithCancel(s.ctx)
+
 	s.mu.Lock()
+	if seq != 0 && s.commitSeq != seq {
+		s.mu.Unlock()
+		cancel()
+		return false
+	}
+	old := s.turn
+	s.turn = nil
 	previous := s.lastDone
 	s.turnID++
 	id := s.turnID
 	turn := &activeTurn{id: id, cancel: cancel, done: make(chan struct{})}
 	s.turn = turn
 	s.lastDone = turn.done
+	// A turn supersedes any finalization still in flight.
+	s.commitSeq++
 	s.mu.Unlock()
+
+	if old != nil {
+		old.cancel()
+		_ = s.send(ServerEvent{ServerContent: &ServerContent{Interrupted: true}})
+	}
 
 	go func() {
 		defer close(turn.done)
@@ -556,6 +615,7 @@ func (s *session) startTurn(run func(context.Context, Sink) error) {
 		}
 		s.clearTurn(id)
 	}()
+	return true
 }
 
 // interrupt cancels the active turn, if any, and tells the client to stop
@@ -564,6 +624,9 @@ func (s *session) interrupt() {
 	s.mu.Lock()
 	turn := s.turn
 	s.turn = nil
+	// The caller started talking again: a turn still finalizing for the
+	// previous utterance must not answer over this one.
+	s.commitSeq++
 	s.mu.Unlock()
 	if turn == nil {
 		return

@@ -42,6 +42,15 @@ type Server struct {
 	// Logger defaults to slog.Default().
 	Logger *slog.Logger
 
+	// Endpoint tunes the server-side VAD. Its zero value means
+	// DefaultEndpointOptions; clients that send activityStart/activityEnd
+	// themselves keep working either way.
+	Endpoint EndpointOptions
+	// DisableEndpoint turns server-side utterance detection off, so a client
+	// must bracket its utterances with activityStart/activityEnd. Leave it off
+	// for a Gemini-compatible endpoint: Gemini detects speech on its own too.
+	DisableEndpoint bool
+
 	WriteTimeout time.Duration
 	PongWait     time.Duration
 	PingInterval time.Duration
@@ -118,13 +127,17 @@ func (s *Server) pingInterval() time.Duration {
 
 func (s *Server) newSession(conn *websocket.Conn) *session {
 	ctx, cancel := context.WithCancel(context.Background())
-	return &session{
+	sess := &session{
 		srv:    s,
 		conn:   conn,
 		log:    s.logger(),
 		ctx:    ctx,
 		cancel: cancel,
 	}
+	if !s.DisableEndpoint {
+		sess.ep = NewEndpointer(s.Endpoint)
+	}
+	return sess
 }
 
 // session is one WebSocket. The reader goroutine owns the socket lifecycle;
@@ -144,11 +157,18 @@ type session struct {
 	setup  *Setup
 	turn   *activeTurn
 	turnID uint64
+
+	// ep detects the caller's utterance boundaries. It is nil when the server
+	// is configured for client-driven boundaries only.
+	ep *Endpointer
 }
 
 type activeTurn struct {
 	id     uint64
 	cancel context.CancelFunc
+	// audio records that the assistant's reply has actually started playing
+	// out. Before that the caller may talk without it being a barge-in.
+	audio bool
 }
 
 func (s *session) run() {
@@ -271,6 +291,9 @@ func (s *session) handleRealtimeInput(in *RealtimeInput) bool {
 
 	if in.ActivityStart != nil {
 		s.interrupt()
+		if s.ep != nil {
+			s.ep.ClientTurnStarted()
+		}
 	}
 
 	chunks := in.MediaChunks
@@ -287,12 +310,7 @@ func (s *session) handleRealtimeInput(in *RealtimeInput) bool {
 			s.closeWith(websocket.CloseUnsupportedData, "invalid base64 audio")
 			return false
 		}
-		if err := engine.PushAudio(s.ctx, pcm, &turnSink{s: s, id: 0}); err != nil {
-			// A vendor hiccup must not end the conversation: the pipeline drops
-			// the broken stream and the next frame opens a new one. Worst case
-			// the utterance commits empty, which the caller already handles.
-			s.log.Warn("push audio", "err", err)
-		}
+		s.pushAudio(engine, pcm)
 	}
 
 	if in.Text != "" {
@@ -302,9 +320,62 @@ func (s *session) handleRealtimeInput(in *RealtimeInput) bool {
 	}
 
 	if in.ActivityEnd != nil || in.AudioStreamEnd {
+		if s.ep != nil {
+			s.ep.ClientTurnEnded()
+		}
 		s.commitUserTurn()
 	}
 	return true
+}
+
+// pushAudio feeds one microphone chunk through the endpointer and forwards the
+// frames it keeps. Without an endpointer every chunk goes straight to the
+// recognizer, which is what a client with its own VAD relies on.
+func (s *session) pushAudio(engine Engine, pcm []byte) {
+	if s.ep == nil {
+		s.forwardAudio(engine, pcm)
+		return
+	}
+	speaking := s.assistantSpeaking()
+	for _, ev := range s.ep.Push(pcm, speaking) {
+		switch ev.Kind {
+		case EndpointStart:
+			// Speech over the assistant is a barge-in: stop the reply before
+			// its audio can catch up with the caller.
+			s.interrupt()
+		case EndpointAudio:
+			s.forwardAudio(engine, ev.PCM)
+		case EndpointEnd:
+			s.commitUserTurn()
+		}
+	}
+}
+
+func (s *session) forwardAudio(engine Engine, pcm []byte) {
+	if err := engine.PushAudio(s.ctx, pcm, &turnSink{s: s, id: 0}); err != nil {
+		// A vendor hiccup must not end the conversation: the pipeline drops the
+		// broken stream and the next frame opens a new one. Worst case the
+		// utterance commits empty, which the caller already handles.
+		s.log.Warn("push audio", "err", err)
+	}
+}
+
+// assistantSpeaking reports whether the assistant's reply is audible to the
+// caller: an active turn that has already written audio.
+func (s *session) assistantSpeaking() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.turn != nil && s.turn.audio
+}
+
+// markReplyAudio records the first frame of a reply so the endpointer can
+// raise its barge-in bar and calibrate the echo.
+func (s *session) markReplyAudio(id uint64) {
+	s.mu.Lock()
+	if s.turn != nil && s.turn.id == id {
+		s.turn.audio = true
+	}
+	s.mu.Unlock()
 }
 
 func (s *session) commitUserTurn() {
@@ -557,6 +628,7 @@ func (t *turnSink) Audio(ctx context.Context, pcm []byte) error {
 		return err
 	}
 	t.audioBytes += len(pcm)
+	t.s.markReplyAudio(t.id)
 	return nil
 }
 

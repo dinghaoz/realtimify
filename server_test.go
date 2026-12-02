@@ -321,6 +321,103 @@ func TestWireShapes(t *testing.T) {
 	})
 }
 
+// sendPCM writes one realtimeInput frame carrying raw 16 kHz PCM.
+func sendPCM(t *testing.T, c *websocket.Conn, pcm []byte) {
+	t.Helper()
+	require.NoError(t, c.WriteJSON(ClientEvent{RealtimeInput: &RealtimeInput{
+		MediaChunks: []Blob{{
+			MimeType: InputMIMEType,
+			Data:     base64.StdEncoding.EncodeToString(pcm),
+		}},
+	}}))
+}
+
+func speechFrames(n int, amp float64) []byte {
+	var b []byte
+	for i := 0; i < n; i++ {
+		b = append(b, pcmFrame(amp)...)
+	}
+	return b
+}
+
+func silenceFrames(n int) []byte { return make([]byte, n*640) }
+
+// TestServerAnswersWhenVADFindsTheUtterance: no activityStart/activityEnd. The
+// endpointer opens the turn on speech and commits it after the hangover, the
+// way Gemini's own server-side VAD behaves.
+func TestServerAnswersWhenVADFindsTheUtterance(t *testing.T) {
+	ts := newTestServer(t, Script{
+		ChunkMS: 5,
+		TTFBMS:  5,
+		Turns:   []ScriptTurn{{UserTranscript: "你好", AssistantText: "你好呀", AudioMS: 60}},
+	}, "")
+	c := dial(t, ts, "", nil)
+	setupSession(t, c)
+
+	// 200 ms of speech, then 1.8 s of silence; the hangover is 1.6 s.
+	sendPCM(t, c, append(speechFrames(10, 0.1), silenceFrames(90)...))
+
+	var userText, assistantText strings.Builder
+	sawAudio := false
+	for {
+		ev := readEvent(t, c)
+		if ev.UsageMetadata != nil {
+			continue
+		}
+		require.NotNil(t, ev.ServerContent, "unexpected frame: %+v", ev)
+		sc := ev.ServerContent
+		if sc.InputTranscription != nil {
+			userText.WriteString(sc.InputTranscription.Text)
+		}
+		if sc.OutputTranscription != nil {
+			assistantText.WriteString(sc.OutputTranscription.Text)
+		}
+		if sc.ModelTurn != nil {
+			sawAudio = true
+		}
+		if sc.TurnComplete {
+			break
+		}
+	}
+	require.Equal(t, "你好", userText.String())
+	require.Equal(t, "你好呀", assistantText.String())
+	require.True(t, sawAudio, "the reply must carry audio")
+}
+
+// TestServerVADBargesInOnSpeech: while the assistant is speaking, speech over
+// the learned echo interrupts the reply even though the client never sent
+// activityStart.
+func TestServerVADBargesInOnSpeech(t *testing.T) {
+	ts := newTestServer(t, Script{
+		ChunkMS: 5,
+		TTFBMS:  5,
+		Turns:   []ScriptTurn{{UserTranscript: "u", AssistantText: "a long reply", AudioMS: 10000}},
+	}, "")
+	c := dial(t, ts, "", nil)
+	setupSession(t, c)
+
+	sendPCM(t, c, append(speechFrames(10, 0.1), silenceFrames(90)...))
+
+	// Wait until the reply is actually playing out.
+	for {
+		ev := readEvent(t, c)
+		if ev.ServerContent != nil && ev.ServerContent.ModelTurn != nil {
+			break
+		}
+	}
+
+	// 400 ms of room noise calibrate the echo reference; then 400 ms of speech
+	// is well over the 240 ms barge-in bar.
+	sendPCM(t, c, append(silenceFrames(20), speechFrames(20, 0.1)...))
+
+	for {
+		ev := readEvent(t, c)
+		if ev.ServerContent != nil && ev.ServerContent.Interrupted {
+			return
+		}
+	}
+}
+
 // TestNewHandleIsURLSafeAndUnique: the handle travels in JSON as a tool-call
 // label; two calls in one session must not share one.
 func TestNewHandleIsURLSafeAndUnique(t *testing.T) {

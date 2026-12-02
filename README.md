@@ -4,9 +4,18 @@ A server that speaks the **Gemini Live** (`BidiGenerateContent`) WebSocket
 protocol, backed by whatever speech stack you plug in.
 
 A client written against Gemini Live connects unchanged — `setup`,
-`realtimeInput` audio chunks, `activityStart`/`activityEnd`, `clientContent`,
+`realtimeInput` audio chunks, `activityStart`/`activityEnd` (optional), `clientContent`,
 `toolResponse`, barge-in, transcriptions — and the server answers with
 `serverContent` frames, 24 kHz PCM audio and `turnComplete`.
+
+Like Gemini, the server detects utterance boundaries itself: a client may stream
+microphone audio continuously without bracketing it with
+`activityStart`/`activityEnd`. A 20 ms energy VAD with an adaptive noise floor
+opens a turn after 60 ms of speech, closes it after 1.6 s of silence, keeps
+600 ms of pre-roll so an interrupting sentence is not truncated, and raises the
+barge-in bar while the assistant is speaking (learning how much of the reply
+leaks back into the microphone). `Server.DisableEndpoint` turns this off and
+requires the client to drive the boundaries.
 
 Internally it is three swappable stages:
 
@@ -79,6 +88,8 @@ The turn loop is provider-agnostic:
   client's `toolResponse` resumes the same turn, and the call/response pair is
   replayed to the model as history;
 - `activityStart` during playback emits `interrupted` and stops synthesis;
+  with server-side VAD the same happens when the caller simply talks over the
+  reply — the client does not have to announce it;
 - running ASR transcripts are reported as `inputTranscription` deltas while the
   user is still speaking. A recognizer that revises an earlier word sends the
   whole line with `replace: true` (a realtimify extension; the Live API's
@@ -107,7 +118,8 @@ go run ./cmd/voice-server \
 
 Every knob has a flag: `-voice` (音色), `-asr-language`, `-tts-language`,
 `-tts-model`, `-llm-model`, `-temperature`, `-max-tokens`, `-clause-runes`,
-`-system`. None of them are logged; keys travel in headers only.
+`-system`, and `-vad` (server-side utterance detection, on by default).
+None of them are logged; keys travel in headers only.
 
 ### Provider bundles
 
@@ -207,6 +219,16 @@ BYTEPLUS_API_KEY=... VERTEX_API_KEY=... VERTEX_PROJECT_ID=... \
   go test -tags livee2e -run LiveBargeIn -v -timeout 10m
 ```
 
+`vad_live_test.go` proves the hands-free path with the same vendors: real
+synthesized speech is streamed as a microphone would, with **no**
+`activityStart`/`activityEnd`, and the server must find the boundaries from
+speech and silence alone and answer.
+
+```bash
+BYTEPLUS_API_KEY=... DEEPSEEK_API_KEY=... \
+  go test -tags livee2e -run LiveServerVAD -v -timeout 5m
+```
+
 The 豆包 (Volcengine) stack and any OpenAI-compatible model have their own
 probes (`volc_live_test.go`, tag `livee2e`): a barge-in must not poison the warm
 TTS connection for the next clause, a synthesized line read back through the
@@ -223,6 +245,7 @@ VOLC_APPID=... VOLC_ACCESS_TOKEN=... DEEPSEEK_API_KEY=... \
 ```
 wire.go            Gemini Live wire types
 server.go          WebSocket session: setup, input, sink → frames
+endpoint.go        server-side VAD (utterance boundaries + barge-in gating)
 engine.go          Engine/Sink interfaces + scripted engine
 config.go          Config and the three stage interfaces with their options
 pipeline.go        ASR → LLM → TTS turn loop

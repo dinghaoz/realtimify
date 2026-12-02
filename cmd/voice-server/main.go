@@ -35,6 +35,7 @@ func main() {
 		ttfbMS     = flag.Int("ttfb-ms", 250, "delay before the first assistant output")
 		scriptPath = flag.String("script", "", "JSON script file (overrides -reply/-user-transcript)")
 		loop       = flag.Bool("loop", false, "replay the script instead of repeating its last turn")
+		vad        = flag.Bool("vad", true, "detect utterance boundaries server-side (hands-free)")
 		verbose    = flag.Bool("v", false, "debug logging")
 
 		llmKey      = flag.String("llm-key", os.Getenv("VERTEX_API_KEY"), "Gemini API key; with -asr-key enables the live pipeline")
@@ -134,6 +135,9 @@ func main() {
 	srv := &realtimify.Server{
 		APIKey: *apiKey,
 		Logger: logger,
+		// Hands-free by default: a client may stream microphone audio without
+		// bracketing it with activityStart/activityEnd, exactly like Gemini.
+		DisableEndpoint: !*vad,
 		Engine: func(_ context.Context, setup *realtimify.Setup) (realtimify.Engine, error) {
 			voiceName := ""
 			if setup.GenerationConfig != nil && setup.GenerationConfig.SpeechConfig != nil &&

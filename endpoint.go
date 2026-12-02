@@ -249,6 +249,13 @@ func (e *Endpointer) UtteranceSeq() uint64 {
 	return e.opened.Load()
 }
 
+// ClientOwnedTurn reports whether the open utterance is bracketed by the client
+// (activityStart/activityEnd) rather than opened by the server's VAD. Like the
+// rest of the boundary state, it is read on the socket reader goroutine.
+func (e *Endpointer) ClientOwnedTurn() bool {
+	return e.turnOpen && e.clientTurn
+}
+
 // SpeechEnded closes the open turn because the recognizer decided the caller
 // has finished speaking, without waiting for the silence hangover. It reports
 // whether it closed anything.

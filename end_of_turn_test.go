@@ -2,7 +2,6 @@ package realtimify
 
 import (
 	"context"
-	"encoding/base64"
 	"errors"
 	"io"
 	"log/slog"
@@ -65,6 +64,74 @@ func openASRSession(t *testing.T, asr *endSignalASR) *fakeASRSession {
 	}
 }
 
+// sinkCaptureEngine records the sink of every forwarded microphone frame and
+// does nothing else. It lets a test hand the server a stale sink directly,
+// without the pipeline's own watcher (which a separate test covers) standing in
+// the way.
+type sinkCaptureEngine struct {
+	mu    sync.Mutex
+	sinks []Sink
+}
+
+func (e *sinkCaptureEngine) PushAudio(_ context.Context, _ []byte, sink Sink) error {
+	e.mu.Lock()
+	e.sinks = append(e.sinks, sink)
+	e.mu.Unlock()
+	return nil
+}
+
+func (e *sinkCaptureEngine) sinkFor(t *testing.T, utterance uint64) Sink {
+	t.Helper()
+	var found Sink
+	require.Eventually(t, func() bool {
+		e.mu.Lock()
+		defer e.mu.Unlock()
+		for _, sink := range e.sinks {
+			if ts, ok := sink.(*turnSink); ok && ts.utterance == utterance {
+				found = sink
+				return true
+			}
+		}
+		return false
+	}, 2*time.Second, 10*time.Millisecond, "no frame was forwarded for utterance %d", utterance)
+	return found
+}
+
+func (e *sinkCaptureEngine) CommitUserTurn(context.Context, Sink) (string, error) { return "", nil }
+func (e *sinkCaptureEngine) Respond(context.Context, string, Sink) error          { return nil }
+func (e *sinkCaptureEngine) SubmitToolResults(context.Context, []FunctionResponse, Sink) error {
+	return nil
+}
+func (e *sinkCaptureEngine) UpdateTools(context.Context, []Tool) error { return nil }
+func (e *sinkCaptureEngine) Close() error                              { return nil }
+
+// holdFirstTTS speaks audio immediately and then keeps the first call open, so
+// a test has a live reply to barge in on. Later calls return at once.
+type holdFirstTTS struct {
+	mu      sync.Mutex
+	calls   int
+	release chan struct{}
+}
+
+func (h *holdFirstTTS) Speak(ctx context.Context, _ string, _ TTSOptions, onPCM func([]byte) error) error {
+	if err := onPCM([]byte{0, 0}); err != nil {
+		return err
+	}
+	h.mu.Lock()
+	first := h.calls == 0
+	h.calls++
+	h.mu.Unlock()
+	if !first {
+		return nil
+	}
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-h.release:
+		return nil
+	}
+}
+
 // TestServerEndsTheTurnWhenTheRecognizerDoes: with server-side VAD the turn
 // usually ends after 1.6 s of silence. A recognizer that reports its own end of
 // utterance (BytePlus' definite result) must end it at once — the words are
@@ -80,38 +147,17 @@ func TestServerEndsTheTurnWhenTheRecognizerDoes(t *testing.T) {
 
 	// The recognizer decides the caller finished.
 	close(session.ended)
-	started := time.Now()
 
-	// The engine reports the end from its own goroutine; a live microphone
-	// keeps sending, so the reader is guaranteed to see the signal. Every 20 ms
-	// a silent chunk, exactly like the browser's audio worklet.
-	silentChunk := base64.StdEncoding.EncodeToString(silenceFrames(1))
-	stop := make(chan struct{})
-	var wg sync.WaitGroup
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
-		tick := time.NewTicker(20 * time.Millisecond)
-		defer tick.Stop()
-		for {
-			select {
-			case <-stop:
-				return
-			case <-tick.C:
-				// The connection may be closing; the read side owns failures.
-				_ = c.WriteJSON(ClientEvent{RealtimeInput: &RealtimeInput{
-					MediaChunks: []Blob{{
-						MimeType: InputMIMEType,
-						Data:     silentChunk,
-					}},
-				}})
-			}
-		}
-	}()
-	defer func() {
-		close(stop)
-		wg.Wait()
-	}()
+	// Let the engine's watcher hand the signal over, then send a handful of
+	// silent chunks — far fewer than the 80 the hangover needs. A turnComplete
+	// from here can only be the recognizer's end; no wall-clock bound is needed
+	// to tell the two paths apart.
+	time.Sleep(50 * time.Millisecond)
+	for i := 0; i < 10; i++ {
+		sendPCM(t, c, silenceFrames(1))
+		time.Sleep(20 * time.Millisecond)
+	}
+	require.NoError(t, c.SetReadDeadline(time.Now().Add(5*time.Second)))
 
 	var transcript strings.Builder
 	for {
@@ -128,33 +174,35 @@ func TestServerEndsTheTurnWhenTheRecognizerDoes(t *testing.T) {
 			break
 		}
 	}
-	require.Less(t, time.Since(started), time.Second,
-		"the recognizer's end of utterance must not wait for the 1.6 s hangover")
 	require.Equal(t, "把灯打开", transcript.String(),
 		"the early end commits the same transcript the hangover would have")
 }
 
 // TestServerIgnoresALateEndSignalForAnEarlierUtterance: utterance one ends
-// through the hangover, utterance two is open, and then the recognizer reports
-// the end of utterance one. That stale decision must not cut utterance two
-// short — the caller is still talking.
+// through the hangover, utterance two is open, and then utterance one's sink
+// reports its end. The signal must not cut utterance two short. The sink is
+// called directly so this pins the server's own guard, not the pipeline's
+// watcher (which TestPipelineDropsAnEndSignalAfterTheTurnWasCommitted covers).
 func TestServerIgnoresALateEndSignalForAnEarlierUtterance(t *testing.T) {
-	asr := newEndSignalASR("第一句", "第二句")
-	c := dial(t, endSignalServer(t, asr), "", nil)
+	engine := &sinkCaptureEngine{}
+	c := dial(t, serverWithEngine(t, engine), "", nil)
 	setupSession(t, c)
 
 	// Utterance one, ended by the ordinary hangover (80 silent frames).
 	sendPCM(t, c, speechFrames(30, 0.1))
-	first := openASRSession(t, asr)
+	first := engine.sinkFor(t, 1)
 	sendPCM(t, c, silenceFrames(80))
 	readUntilTurnComplete(t, c)
 
 	// Utterance two, still being spoken.
 	sendPCM(t, c, speechFrames(30, 0.1))
-	second := openASRSession(t, asr)
+	second := engine.sinkFor(t, 2)
 	require.NotSame(t, first, second)
 
-	close(first.ended) // the recognizer's late end for utterance one
+	// Utterance one's recognizer reports its end now.
+	firstEnd, ok := first.(UtteranceEndSink)
+	require.True(t, ok, "the server's sink accepts end-of-utterance reports")
+	require.NoError(t, firstEnd.UserUtteranceEnded(context.Background()))
 
 	// Keep the microphone alive briefly so the stale signal is read and judged.
 	for i := 0; i < 5; i++ {
@@ -180,6 +228,92 @@ func TestServerIgnoresALateEndSignalForAnEarlierUtterance(t *testing.T) {
 	}
 }
 
+// TestServerEndsABargeWhenTheRecognizerDoes: a caller talking over a live reply
+// is a barge-in, and the recognizer's end of utterance must commit it. The
+// reply is interrupted by the commit, and the caller's words get their own
+// answer — the barge candidate path must not swallow the turn.
+func TestServerEndsABargeWhenTheRecognizerDoes(t *testing.T) {
+	asr := newEndSignalASR("把灯打开")
+	tts := &holdFirstTTS{release: make(chan struct{})}
+	pipeline := NewPipeline(Config{
+		ASR: asr,
+		LLM: &fakeLLM{fragments: []string{"灯打开了。"}},
+		TTS: tts,
+	})
+	c := dial(t, serverWithEngine(t, pipeline), "", nil)
+	setupSession(t, c)
+
+	// A text turn starts the reply; the TTS holds it open so it is still
+	// speaking when the caller talks over it.
+	require.NoError(t, c.WriteJSON(ClientEvent{ClientContent: &ClientContent{
+		Turns:        []Content{{Role: "user", Parts: []Part{{Text: "开灯"}}}},
+		TurnComplete: true,
+	}}))
+	for {
+		ev := readEvent(t, c)
+		if sc := ev.ServerContent; sc != nil && sc.ModelTurn != nil {
+			break
+		}
+	}
+
+	// Sustained speech over the reply opens a barge turn: 300 ms of speech at
+	// an amplitude well above the learned echo.
+	sendPCM(t, c, speechFrames(25, 0.3))
+	session := openASRSession(t, asr)
+	close(session.ended)
+	time.Sleep(50 * time.Millisecond)
+	for i := 0; i < 10; i++ {
+		sendPCM(t, c, silenceFrames(1))
+		time.Sleep(20 * time.Millisecond)
+	}
+	require.NoError(t, c.SetReadDeadline(time.Now().Add(5*time.Second)))
+
+	var interrupted, completed bool
+	var transcript strings.Builder
+	for !completed {
+		ev := readEvent(t, c)
+		sc := ev.ServerContent
+		if sc == nil {
+			continue
+		}
+		if sc.Interrupted {
+			interrupted = true
+		}
+		if sc.InputTranscription != nil {
+			transcript.WriteString(sc.InputTranscription.Text)
+		}
+		if sc.TurnComplete {
+			completed = true
+		}
+	}
+	require.True(t, interrupted, "the barge-in must stop the reply that was playing")
+	require.Equal(t, "把灯打开", transcript.String())
+}
+
+// TestSessionLeavesAClientOwnedTurnOpenWhenTheRecognizerEnds: the client opened
+// the turn with activityStart, so the server may not close it even when the
+// recognizer says the speech stopped. The client's activityEnd owns that
+// boundary.
+func TestSessionLeavesAClientOwnedTurnOpenWhenTheRecognizerEnds(t *testing.T) {
+	ep := NewEndpointer(EndpointOptions{})
+	ep.ClientTurnStarted()
+	s := &session{
+		log: slog.New(slog.NewTextHandler(io.Discard, nil)),
+		ep:  ep,
+	}
+
+	pushFrames(ep, 3, 0.1, false)
+	require.True(t, ep.ClientOwnedTurn())
+	sink := &turnSink{s: s, utterance: ep.UtteranceSeq()}
+	require.True(t, sink.ClientBracketedTurn(),
+		"the pipeline must be told not to enable vendor endpointing for this turn")
+	require.NoError(t, sink.UserUtteranceEnded(context.Background()))
+	require.False(t, s.endUtteranceByRecognition(), "the client still owns the turn")
+	require.Equal(t, []EndpointKind{EndpointAudio}, kinds(pushFrames(ep, 1, 0.1, false)),
+		"audio keeps flowing into the open turn")
+	require.True(t, ep.ClientTurnEnded(), "only the client's end closes the turn")
+}
+
 // TestSessionDropsAnEndSignalForAnEarlierUtterance exercises the guard where it
 // lives: the sink records the utterance the signal belongs to, and the reader
 // only acts while that utterance is still the open one.
@@ -194,8 +328,8 @@ func TestSessionDropsAnEndSignalForAnEarlierUtterance(t *testing.T) {
 	require.NoError(t, (&turnSink{s: s, utterance: 1}).UserUtteranceEnded(context.Background()))
 	require.True(t, s.endUtteranceByRecognition(), "the open utterance closes")
 
-	// The caller speaks again: utterance 2.
-	pushFrames(ep, 15, 0, false)  // mute window
+	// The caller speaks again: utterance 2, after the mute window.
+	pushFrames(ep, DefaultEndpointOptions().MuteFrames, 0, false)
 	pushFrames(ep, 3, 0.1, false) // opens
 	require.EqualValues(t, 2, ep.UtteranceSeq())
 

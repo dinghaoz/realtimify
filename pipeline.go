@@ -68,7 +68,15 @@ func (p *Pipeline) PushAudio(ctx context.Context, pcm16k []byte, sink Sink) erro
 			return errors.New("realtimify: pipeline has no ASR configured")
 		}
 		turn := &asrTurn{done: make(chan struct{})}
-		session, err := p.cfg.ASR.Open(ctx, p.cfg.ASROptions, func(text string) error {
+		opts := p.cfg.ASROptions
+		if bracketed, ok := sink.(ClientTurnSink); ok {
+			// A client-bracketed turn is not the server's to end early, so the
+			// recognizer must not endpoint on its own either: BytePlus stops
+			// recognizing a stream after a definite result, which would drop
+			// everything the caller says after a mid-sentence pause.
+			opts.ClientBracketed = bracketed.ClientBracketedTurn()
+		}
+		session, err := p.cfg.ASR.Open(ctx, opts, func(text string) error {
 			return p.reportTranscript(ctx, turn, sink, text)
 		})
 		if err != nil {

@@ -290,9 +290,74 @@ func TestBytePlusASRFraming(t *testing.T) {
 
 	require.Equal(t, "bigmodel", setup["request"].(map[string]any)["model_name"])
 	require.Equal(t, "zh-CN", setup["request"].(map[string]any)["language"], "ASROptions.Language must reach the vendor request")
+	require.Equal(t, float64(bytePlusASRDefaultEndWindow), setup["request"].(map[string]any)["end_window_size"],
+		"vendor-side endpointing is what makes the early end of turn fire")
 	audioCfg := setup["audio"].(map[string]any)
 	require.Equal(t, "pcm", audioCfg["format"])
 	require.Equal(t, float64(InputSampleRate), audioCfg["sample_rate"])
+}
+
+// TestBytePlusASREndWindowRequest: the vendor only endpoint-detects when the
+// setup frame carries end_window_size under request, and a client-bracketed
+// turn must not ask for it at all (the vendor stops recognizing a stream after
+// a definite result).
+func TestBytePlusASREndWindowRequest(t *testing.T) {
+	cases := []struct {
+		name      string
+		opts      ASROptions
+		provider  int
+		wantValue any // nil: the key must be absent
+	}{
+		{"server VAD default", ASROptions{}, 0, float64(bytePlusASRDefaultEndWindow)},
+		{"server VAD override", ASROptions{}, 1500, float64(1500)},
+		{"client bracketed", ASROptions{ClientBracketed: true}, 0, nil},
+		{"client bracketed ignores the override", ASROptions{ClientBracketed: true}, 1500, nil},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			setups := make(chan map[string]any, 1)
+			upgrader := websocket.Upgrader{}
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				conn, err := upgrader.Upgrade(w, r, nil)
+				if err != nil {
+					return
+				}
+				defer func() { _ = conn.Close() }()
+				_, data, err := conn.ReadMessage()
+				if err != nil {
+					return
+				}
+				frame, err := parseSAUC(data)
+				require.NoError(t, err)
+				require.Equal(t, byte(saucTypeFullReq), frame.messageType)
+				var setup map[string]any
+				require.NoError(t, json.Unmarshal(frame.payload, &setup))
+				setups <- setup
+				_, _, _ = conn.ReadMessage()
+			}))
+			t.Cleanup(srv.Close)
+
+			asr := &BytePlusASR{
+				APIKey:      "test-key",
+				URL:         "ws" + strings.TrimPrefix(srv.URL, "http"),
+				EndWindowMS: tc.provider,
+			}
+			session, err := asr.Open(context.Background(), tc.opts, nil)
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = session.Close() })
+
+			setup := <-setups
+			request, ok := setup["request"].(map[string]any)
+			require.True(t, ok, "end_window_size belongs under request")
+			got, present := request["end_window_size"]
+			if tc.wantValue == nil {
+				require.False(t, present, "a client-bracketed turn must not enable vendor endpointing")
+				return
+			}
+			require.True(t, present, "server-side VAD needs the vendor to endpoint")
+			require.Equal(t, tc.wantValue, got)
+		})
+	}
 }
 
 func TestBytePlusTTSSpeak(t *testing.T) {
@@ -802,6 +867,46 @@ func TestPipelineStopsWatchingForTheEndWhenClosed(t *testing.T) {
 	}
 }
 
+// TestPipelineIgnoresTheEndSignalForAPlainSink: the sink is not required to
+// accept end-of-utterance reports. A watcher with nowhere to report must not
+// stall the next push or the commit.
+func TestPipelineIgnoresTheEndSignalForAPlainSink(t *testing.T) {
+	factory := &fakeASRFactory{}
+	p := NewPipeline(Config{ASR: factory})
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	t.Cleanup(func() { _ = p.Close() })
+
+	require.NoError(t, p.PushAudio(ctx, []byte("audio"), plainSink{}))
+	close(factory.session.ended)
+
+	require.NoError(t, p.PushAudio(ctx, []byte("audio"), plainSink{}))
+	_, err := p.CommitUserTurn(ctx, plainSink{})
+	require.NoError(t, err)
+}
+
+// TestPipelineTellsTheRecognizerWhenTheClientBracketsTheTurn: the server may
+// not end a turn the client still holds, so a client-bracketed turn must not
+// turn on vendor endpointing — BytePlus stops recognizing the stream after a
+// definite result, which would drop everything said after a pause.
+func TestPipelineTellsTheRecognizerWhenTheClientBracketsTheTurn(t *testing.T) {
+	factory := &fakeASRFactory{}
+	p := NewPipeline(Config{ASR: factory})
+	ctx := context.Background()
+	t.Cleanup(func() { _ = p.Close() })
+
+	bracketed := &clientBracketedSink{recordingSink: &recordingSink{}}
+	require.NoError(t, p.PushAudio(ctx, []byte("audio"), bracketed))
+	require.True(t, factory.lastOpts.ClientBracketed,
+		"a client-bracketed turn must not enable vendor endpointing")
+
+	_, err := p.CommitUserTurn(ctx, bracketed)
+	require.NoError(t, err)
+	require.NoError(t, p.PushAudio(ctx, []byte("audio"), &recordingSink{}))
+	require.False(t, factory.lastOpts.ClientBracketed,
+		"a server-VAD turn wants the recognizer's own end of utterance")
+}
+
 // TestPipelineCloseClosesTheTTS: a provider may hold a warm vendor connection
 // (Volcengine TTS does); the session's engine close has to release it.
 func TestPipelineCloseClosesTheTTS(t *testing.T) {
@@ -817,6 +922,25 @@ func (c *closeTTS) Speak(context.Context, string, TTSOptions, func([]byte) error
 func (c *closeTTS) Close() error                                                        { c.closed = true; return nil }
 
 // --- fakes ---
+
+// plainSink implements Sink and nothing else: no transcript replacement and no
+// end-of-utterance reports.
+type plainSink struct{}
+
+func (plainSink) UserTranscription(context.Context, string, bool) error { return nil }
+func (plainSink) AssistantTranscription(context.Context, string) error  { return nil }
+func (plainSink) Audio(context.Context, []byte) error                   { return nil }
+func (plainSink) ToolCall(context.Context, []FunctionCall) error        { return nil }
+func (plainSink) Usage(context.Context, UsageMetadata) error            { return nil }
+func (plainSink) TurnComplete(context.Context) error                    { return nil }
+
+// clientBracketedSink is a recordingSink that says the client owns the turn.
+type clientBracketedSink struct {
+	*recordingSink
+}
+
+func (clientBracketedSink) ClientBracketedTurn() bool { return true }
+
 type recordingSink struct {
 	userText      []string
 	assistantText []string

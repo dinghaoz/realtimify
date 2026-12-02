@@ -39,7 +39,11 @@ func fakeSAUCServer(t *testing.T, send func(*websocket.Conn)) *BytePlusASR {
 		}
 		send(conn)
 		// Keep the stream open like the vendor does until the client leaves.
-		_, _, _ = conn.ReadMessage()
+		for {
+			if _, _, err := conn.ReadMessage(); err != nil {
+				return
+			}
+		}
 	}))
 	t.Cleanup(srv.Close)
 	return &BytePlusASR{APIKey: "k", URL: "ws" + strings.TrimPrefix(srv.URL, "http")}
@@ -171,6 +175,64 @@ func TestBytePlusASRSocketDeathIsNotAnEndOfUtterance(t *testing.T) {
 		t.Fatal("a dead socket is not an end of utterance")
 	case <-time.After(200 * time.Millisecond):
 	}
+}
+
+// TestBytePlusASRANonDefiniteUtteranceIsNotAnEnd: a result frame can carry
+// utterances that are still in progress. Only definite marks the end of the
+// caller's speech; treating any utterance list as final would commit a
+// sentence the caller is still saying.
+func TestBytePlusASRANonDefiniteUtteranceIsNotAnEnd(t *testing.T) {
+	asr := fakeSAUCServer(t, func(conn *websocket.Conn) {
+		_ = conn.WriteMessage(websocket.BinaryMessage,
+			saucFrame(saucTypeServer, 0, saucSerialization, 0,
+				[]byte(`{"result":{"text":"你好","utterances":[{"text":"你好","definite":false}]}}`)))
+	})
+
+	handle, err := asr.Open(context.Background(), ASROptions{}, nil)
+	require.NoError(t, err)
+	session := handle.(*ASRSession)
+	t.Cleanup(func() { _ = session.Close() })
+	require.NoError(t, session.Push(context.Background(), []byte("audio")))
+
+	select {
+	case <-session.Ended():
+		t.Fatal("a non-definite utterance is not an end of utterance")
+	case <-time.After(200 * time.Millisecond):
+	}
+	require.NoError(t, session.Err())
+}
+
+// TestBytePlusASRFinishAfterDefiniteReturnsTheTranscript: the early end commits
+// the turn while the audio stream is still open, so Finish runs on a stream the
+// vendor already finalized. It must return that transcript at once instead of
+// waiting out the final-packet timeout.
+func TestBytePlusASRFinishAfterDefiniteReturnsTheTranscript(t *testing.T) {
+	asr := fakeSAUCServer(t, func(conn *websocket.Conn) {
+		_ = conn.WriteMessage(websocket.BinaryMessage,
+			saucFrame(saucTypeServer, 0, saucSerialization, 0,
+				[]byte(`{"result":{"text":"把灯打开","utterances":[{"text":"把灯打开","definite":true}]}}`)))
+	})
+
+	handle, err := asr.Open(context.Background(), ASROptions{}, nil)
+	require.NoError(t, err)
+	session := handle.(*ASRSession)
+	t.Cleanup(func() { _ = session.Close() })
+	require.NoError(t, session.Push(context.Background(), []byte("audio")))
+
+	select {
+	case <-session.Ended():
+	case <-time.After(2 * time.Second):
+		t.Fatal("the definite result must signal the end of the utterance")
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	started := time.Now()
+	text, err := session.Finish(ctx)
+	require.NoError(t, err)
+	require.Equal(t, "把灯打开", text)
+	require.Less(t, time.Since(started), 500*time.Millisecond,
+		"a definite transcript needs no second round trip")
 }
 
 // TestBytePlusASRErrorFrameKeepsTheVendorMessage: error frames carry a code

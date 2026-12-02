@@ -838,8 +838,30 @@ func (t *turnSink) UserUtteranceEnded(_ context.Context) error {
 	if t.utterance == 0 {
 		return nil
 	}
-	t.s.speechEndedFor.Store(t.utterance)
-	return nil
+	// Keep the newest utterance when two signals race: an older one stored after
+	// the newer would make the reader drop the later signal, and that turn would
+	// fall back to the hangover for no reason.
+	for {
+		current := t.s.speechEndedFor.Load()
+		if t.utterance <= current {
+			return nil
+		}
+		if t.s.speechEndedFor.CompareAndSwap(current, t.utterance) {
+			return nil
+		}
+	}
+}
+
+// ClientBracketedTurn reports that the client owns this utterance's boundary,
+// so the recognizer must not endpoint on its own. Without an endpointer every
+// turn is client-driven; with one, only a turn the client opened with
+// activityStart is. It runs on the socket reader goroutine, like the boundary
+// state it reads.
+func (t *turnSink) ClientBracketedTurn() bool {
+	if t.s.ep == nil {
+		return true
+	}
+	return t.s.ep.ClientOwnedTurn()
 }
 
 // UserTranscriptionReplace renders a corrected recognition line in place.

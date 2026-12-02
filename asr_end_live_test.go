@@ -57,6 +57,11 @@ func TestLiveBytePlusEndsTheUtteranceByItself(t *testing.T) {
 
 	// Silence, and no last packet: only the vendor's own endpointing can end
 	// this utterance.
+	select {
+	case <-session.Ended():
+		t.Fatal("the vendor ended the utterance before the caller went quiet")
+	default:
+	}
 	quietFrom := time.Now()
 	silence := make([]byte, chunk)
 	for i := 0; i < 20; i++ {
@@ -65,8 +70,8 @@ func TestLiveBytePlusEndsTheUtteranceByItself(t *testing.T) {
 		case <-session.Ended():
 			elapsed := time.Since(quietFrom)
 			t.Logf("vendor ended the utterance after %s of silence: %q", elapsed.Round(time.Millisecond), session.LastText())
-			require.Less(t, elapsed, 1200*time.Millisecond,
-				"the vendor must finalize within its 800 ms window, or the early end never fires")
+			require.Less(t, elapsed, 1500*time.Millisecond,
+				"the vendor must finalize inside its 800 ms window (plus push jitter), or the early end never fires")
 			require.True(t, strings.Contains(session.LastText(), "吃饭"),
 				"the definite result must carry the transcript, got %q", session.LastText())
 			return

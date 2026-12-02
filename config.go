@@ -24,6 +24,14 @@ type ASROptions struct {
 	// SampleRate is the PCM rate of the pushed audio. Zero means the provider's
 	// default, which is 16000 for every implementation shipped here.
 	SampleRate int
+	// ClientBracketed says the caller will end this utterance itself
+	// (activityStart/activityEnd, or a batch upload). The recognizer must not
+	// enable its own endpointing then: nobody may act on an early end while the
+	// client still holds the turn, and a vendor that finalizes at a mid-sentence
+	// pause would stop recognizing the rest of it — the vendor does not resume a
+	// stream after a definite result. Providers that do not endpoint themselves
+	// ignore this.
+	ClientBracketed bool
 }
 
 // ASRSessionHandle is the small surface the pipeline needs from a recognizer.

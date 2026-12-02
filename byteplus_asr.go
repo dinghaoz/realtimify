@@ -64,7 +64,9 @@ type BytePlusASR struct {
 	Language string
 	// EndWindowMS is how much silence the vendor waits before it finalizes the
 	// utterance on its own (a definite result), ending the server's turn early.
-	// Zero uses bytePlusASRDefaultEndWindow.
+	// Zero uses bytePlusASRDefaultEndWindow. It is not sent for a session opened
+	// with ASROptions.ClientBracketed: the server cannot end such a turn early,
+	// and the vendor stops recognizing the stream after a definite result.
 	EndWindowMS int
 }
 
@@ -144,12 +146,19 @@ func (b *BytePlusASR) Open(ctx context.Context, opts ASROptions, onPartial func(
 			"model_name":      model,
 			"result_type":     "full",
 			"show_utterances": true,
-			// Endpointing on the vendor side: after this much silence the
-			// vendor finalizes the utterance by itself and reports it as
-			// definite, which the server turns into an early end of turn
-			// instead of waiting out its own 1.6 s hangover.
-			"end_window_size": endWindow,
 		},
+	}
+	request := req["request"].(map[string]any)
+	if !opts.ClientBracketed {
+		// Endpointing on the vendor side: after this much silence the vendor
+		// finalizes the utterance by itself and reports it as definite, which
+		// the server turns into an early end of turn instead of waiting out its
+		// own 1.6 s hangover.
+		//
+		// Never for a client-bracketed turn: the server may not act on the
+		// early end while the client still owns the boundary, and a definite
+		// result stops the vendor from recognizing the rest of the stream.
+		request["end_window_size"] = endWindow
 	}
 	language := opts.Language
 	if language == "" {

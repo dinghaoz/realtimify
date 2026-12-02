@@ -54,6 +54,16 @@ type UtteranceEndSink interface {
 	UserUtteranceEnded(ctx context.Context) error
 }
 
+// ClientTurnSink is a Sink that can say the client owns the current utterance's
+// boundary (activityStart/activityEnd, or a server configured without its own
+// VAD). The pipeline asks before opening recognition: a client-bracketed turn
+// must not let the recognizer endpoint on its own, because the server may not
+// commit a turn the client still holds and a vendor that finalizes at a pause
+// stops recognizing the rest of that stream.
+type ClientTurnSink interface {
+	ClientBracketedTurn() bool
+}
+
 // TranscriptReplacer is a Sink that can show a corrected transcript line.
 // Recognition sometimes revises words it already reported ("今天天汽" →
 // "今天天气"); that cannot be expressed as an appended fragment. A sink that

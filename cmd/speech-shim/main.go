@@ -209,7 +209,10 @@ func transcribe(r *http.Request, asr *realtimify.BytePlusASR, language string) (
 	}
 
 	ctx := r.Context()
-	session, err := asr.Open(ctx, realtimify.ASROptions{Language: language, SampleRate: sampleRate}, nil)
+	// One recognition stream covers the whole upload, and the caller decides when
+	// it ends, so the vendor must not endpoint at a pause inside the file: it
+	// stops recognizing the stream after a definite result.
+	session, err := asr.Open(ctx, realtimify.ASROptions{Language: language, SampleRate: sampleRate, ClientBracketed: true}, nil)
 	if err != nil {
 		return "", err
 	}

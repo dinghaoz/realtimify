@@ -669,6 +669,46 @@ func TestPipelineKeepsTranscriptStatePerUtterance(t *testing.T) {
 		"B's second partial is a delta of B's own line, not the whole line again")
 }
 
+// TestPipelineClosesAFailedTurnOnce: a push error and a concurrent commit can
+// both reach the same recognition stream. Only the owner may close it — two
+// closes race on the vendor socket.
+func TestPipelineClosesAFailedTurnOnce(t *testing.T) {
+	asr := &fakeASRFactory{}
+	p := NewPipeline(Config{ASR: asr})
+	sink := &fragmentSink{}
+	ctx := context.Background()
+
+	require.NoError(t, p.PushAudio(ctx, []byte{1}, sink))
+	session := asr.session
+
+	pushEntered := make(chan struct{})
+	finishStarted := make(chan struct{})
+	// The next push enters the stream, then fails while the commit finalizes it.
+	session.pushHook = func() error {
+		close(pushEntered)
+		<-finishStarted
+		return errors.New("socket died")
+	}
+	session.finish = func(context.Context) (string, error) {
+		close(finishStarted)
+		return "第一句", nil
+	}
+
+	pushErr := make(chan error, 1)
+	go func() { pushErr <- p.PushAudio(ctx, []byte{2}, sink) }()
+	<-pushEntered
+
+	commitDone := make(chan struct{})
+	go func() {
+		_, _ = p.CommitUserTurn(ctx, sink)
+		close(commitDone)
+	}()
+	<-commitDone
+	require.Error(t, <-pushErr)
+
+	require.Equal(t, 1, session.closes, "the turn must be closed exactly once")
+}
+
 // TestPipelineCloseClosesTheTTS: a provider may hold a warm vendor connection
 // (Volcengine TTS does); the session's engine close has to release it.
 func TestPipelineCloseClosesTheTTS(t *testing.T) {
@@ -791,12 +831,19 @@ type fakeASRSession struct {
 	onPartial func(string) error
 	final     string // Finish transcript; empty means "你好呀"
 	finish    func(context.Context) (string, error)
+	pushHook  func() error
 	pushErr   error // Push failure, to simulate a broken stream
 	pushed    int
 	closed    bool
+	closes    int
 }
 
 func (s *fakeASRSession) Push(_ context.Context, pcm []byte) error {
+	if s.pushHook != nil {
+		if err := s.pushHook(); err != nil {
+			return err
+		}
+	}
 	if s.pushErr != nil {
 		return s.pushErr
 	}
@@ -816,6 +863,7 @@ func (s *fakeASRSession) Finish(ctx context.Context) (string, error) {
 
 func (s *fakeASRSession) Close() error {
 	s.closed = true
+	s.closes++
 	return nil
 }
 

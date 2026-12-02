@@ -54,6 +54,11 @@ type Server struct {
 	WriteTimeout time.Duration
 	PongWait     time.Duration
 	PingInterval time.Duration
+
+	// UserTurnFinalizeTimeout bounds how long a recognizer may take to produce
+	// an utterance's final line before the server commits with the running
+	// transcript. Zero means 2 s.
+	UserTurnFinalizeTimeout time.Duration
 }
 
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -123,6 +128,13 @@ func (s *Server) pingInterval() time.Duration {
 		return s.PingInterval
 	}
 	return defaultPingInterval
+}
+
+func (s *Server) finalizeTimeout() time.Duration {
+	if s.UserTurnFinalizeTimeout > 0 {
+		return s.UserTurnFinalizeTimeout
+	}
+	return userTurnFinalizeTimeout
 }
 
 func (s *Server) newSession(conn *websocket.Conn) *session {
@@ -414,7 +426,7 @@ func (s *session) commitUserTurn() {
 }
 
 func (s *session) finishUserTurn(engine Engine, seq uint64) {
-	ctx, cancel := context.WithTimeout(s.ctx, userTurnFinalizeTimeout)
+	ctx, cancel := context.WithTimeout(s.ctx, s.srv.finalizeTimeout())
 	defer cancel()
 	started := time.Now()
 	text, err := engine.CommitUserTurn(ctx, &turnSink{s: s, id: 0})

@@ -76,13 +76,18 @@ func (p *Pipeline) PushAudio(ctx context.Context, pcm16k []byte, sink Sink) erro
 	if err := turn.handle.Push(ctx, pcm16k); err != nil {
 		// A stream that failed mid-utterance (vendor error, socket death) would
 		// fail every later push too; drop it so the next frame recognizes into a
-		// fresh stream instead of a dead one.
+		// fresh stream instead of a dead one. If a commit already took the turn,
+		// the commit owns it and will close it once; closing it here as well
+		// would race the finalizer.
 		p.asrMu.Lock()
-		if p.asr == turn {
+		owned := p.asr == turn
+		if owned {
 			p.asr = nil
 		}
 		p.asrMu.Unlock()
-		_ = turn.handle.Close()
+		if owned {
+			_ = turn.handle.Close()
+		}
 		return err
 	}
 	return nil

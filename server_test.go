@@ -542,6 +542,9 @@ type slowCommitEngine struct {
 	pushed  int
 	started chan struct{}
 	release chan struct{}
+	// text is the final transcript the "recognizer" returns. Empty means it
+	// found nothing, which commits an empty turn.
+	text string
 }
 
 func (e *slowCommitEngine) PushAudio(context.Context, []byte, Sink) error {
@@ -554,11 +557,13 @@ func (e *slowCommitEngine) PushAudio(context.Context, []byte, Sink) error {
 func (e *slowCommitEngine) CommitUserTurn(ctx context.Context, sink Sink) (string, error) {
 	close(e.started)
 	<-e.release
-	const text = "你说了什么"
-	if err := sink.UserTranscription(ctx, text, true); err != nil {
+	if e.text == "" {
+		return "", nil
+	}
+	if err := sink.UserTranscription(ctx, e.text, true); err != nil {
 		return "", err
 	}
-	return text, nil
+	return e.text, nil
 }
 
 func (e *slowCommitEngine) Respond(ctx context.Context, text string, sink Sink) error {
@@ -585,7 +590,7 @@ func (e *slowCommitEngine) pushes() int {
 
 func newSlowCommitServer(t *testing.T) (*slowCommitEngine, *httptest.Server) {
 	t.Helper()
-	engine := &slowCommitEngine{started: make(chan struct{}), release: make(chan struct{})}
+	engine := &slowCommitEngine{started: make(chan struct{}), release: make(chan struct{}), text: "你说了什么"}
 	srv := &Server{
 		Logger:          slog.New(slog.NewTextHandler(io.Discard, nil)),
 		DisableEndpoint: true,
@@ -673,6 +678,106 @@ func TestServerDropsTheReplyOfASupersededCommit(t *testing.T) {
 		}
 	}
 	require.True(t, sawTranscript, "the final transcript still belongs to the caller")
+}
+
+// TestServerDropsTheEmptyTurnOfASupersededCommit: an empty final that arrives
+// after the caller already moved on must not emit a turnComplete either. A
+// stray boundary frame would end the next turn on the client.
+func TestServerDropsTheEmptyTurnOfASupersededCommit(t *testing.T) {
+	engine, ts := newSlowCommitServer(t)
+	engine.text = ""
+	c := dial(t, ts, "", nil)
+	setupSession(t, c)
+
+	require.NoError(t, c.WriteJSON(ClientEvent{RealtimeInput: &RealtimeInput{ActivityStart: &struct{}{}}}))
+	sendPCM(t, c, make([]byte, 320))
+	require.NoError(t, c.WriteJSON(ClientEvent{RealtimeInput: &RealtimeInput{ActivityEnd: &struct{}{}}}))
+	select {
+	case <-engine.started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("the commit never started")
+	}
+	before := engine.pushes()
+
+	require.NoError(t, c.WriteJSON(ClientEvent{RealtimeInput: &RealtimeInput{ActivityStart: &struct{}{}}}))
+	sendPCM(t, c, make([]byte, 320))
+	require.Eventually(t, func() bool { return engine.pushes() > before }, time.Second, 10*time.Millisecond)
+	close(engine.release)
+
+	require.NoError(t, c.SetReadDeadline(time.Now().Add(300*time.Millisecond)))
+	for {
+		var ev ServerEvent
+		if err := c.ReadJSON(&ev); err != nil {
+			break
+		}
+		if sc := ev.ServerContent; sc != nil {
+			require.False(t, sc.TurnComplete, "an abandoned empty turn must not complete")
+			require.Nil(t, sc.OutputTranscription, "an abandoned empty turn must not speak")
+		}
+	}
+}
+
+// blockingFinalizeEngine never finishes its recognition pass on its own; it only
+// returns when the context budget expires.
+type blockingFinalizeEngine struct {
+	started chan struct{}
+	respond int
+}
+
+func (e *blockingFinalizeEngine) PushAudio(context.Context, []byte, Sink) error { return nil }
+
+func (e *blockingFinalizeEngine) CommitUserTurn(ctx context.Context, _ Sink) (string, error) {
+	close(e.started)
+	<-ctx.Done()
+	return "", ctx.Err()
+}
+
+func (e *blockingFinalizeEngine) Respond(context.Context, string, Sink) error {
+	e.respond++
+	return nil
+}
+
+func (e *blockingFinalizeEngine) SubmitToolResults(context.Context, []FunctionResponse, Sink) error {
+	return nil
+}
+func (e *blockingFinalizeEngine) UpdateTools(context.Context, []Tool) error { return nil }
+func (e *blockingFinalizeEngine) Close() error                              { return nil }
+
+// TestServerBoundsTheFinalizer: a recognizer that never returns must not leave
+// the turn hanging. Once the budget expires the server closes the turn so the
+// client can speak again.
+func TestServerBoundsTheFinalizer(t *testing.T) {
+	engine := &blockingFinalizeEngine{started: make(chan struct{})}
+	srv := &Server{
+		Logger:                  slog.New(slog.NewTextHandler(io.Discard, nil)),
+		DisableEndpoint:         true,
+		UserTurnFinalizeTimeout: 50 * time.Millisecond,
+		Engine:                  func(context.Context, *Setup) (Engine, error) { return engine, nil },
+	}
+	ts := httptest.NewServer(srv)
+	t.Cleanup(ts.Close)
+	c := dial(t, ts, "", nil)
+	setupSession(t, c)
+
+	require.NoError(t, c.WriteJSON(ClientEvent{RealtimeInput: &RealtimeInput{ActivityStart: &struct{}{}}}))
+	sendPCM(t, c, make([]byte, 320))
+	require.NoError(t, c.WriteJSON(ClientEvent{RealtimeInput: &RealtimeInput{ActivityEnd: &struct{}{}}}))
+	select {
+	case <-engine.started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("the commit never started")
+	}
+
+	// The budget is 50 ms; well inside a second the turn must be closed.
+	require.NoError(t, c.SetReadDeadline(time.Now().Add(time.Second)))
+	for {
+		var ev ServerEvent
+		require.NoError(t, c.ReadJSON(&ev), "a stalled finalizer must still close the turn")
+		if sc := ev.ServerContent; sc != nil && sc.TurnComplete {
+			require.Zero(t, engine.respond, "an empty turn has nothing to answer")
+			return
+		}
+	}
 }
 
 // TestNewHandleIsURLSafeAndUnique: the handle travels in JSON as a tool-call

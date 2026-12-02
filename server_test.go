@@ -780,6 +780,130 @@ func TestServerBoundsTheFinalizer(t *testing.T) {
 	}
 }
 
+// TestServerIgnoresThinkTimeNoise: between the caller's pause and the reply's
+// first audio nothing is playing. A cough in that gap must not barge in and
+// cancel an answer the caller has never heard.
+func TestServerIgnoresThinkTimeNoise(t *testing.T) {
+	ts := newTestServer(t, Script{
+		ChunkMS: 5,
+		TTFBMS:  1500,
+		Turns:   []ScriptTurn{{UserTranscript: "你好", AssistantText: "你好呀", AudioMS: 60}},
+	}, "")
+	c := dial(t, ts, "", nil)
+	setupSession(t, c)
+
+	// 200 ms of speech, then 1.8 s of silence: the hangover commits the turn.
+	sendPCM(t, c, append(speechFrames(10, 0.1), silenceFrames(90)...))
+
+	// The committed transcript arrives before Respond starts; wait for it, then
+	// let the reply enter its think time.
+	for {
+		ev := readEvent(t, c)
+		sc := ev.ServerContent
+		require.NotNil(t, sc, "unexpected frame: %+v", ev)
+		require.False(t, sc.Interrupted)
+		if sc.InputTranscription != nil && sc.InputTranscription.Text == "你好" {
+			break
+		}
+	}
+	time.Sleep(100 * time.Millisecond)
+
+	// A streaming microphone keeps sending frames: silence burns the 300 ms
+	// post-turn mute window, leaving a 60 ms cough well inside the 1.5 s think
+	// time to hit the ordinary onset gate.
+	sendPCM(t, c, silenceFrames(20))
+	sendPCM(t, c, speechFrames(3, 0.1))
+
+	require.NoError(t, c.SetReadDeadline(time.Now().Add(5*time.Second)))
+	for {
+		var ev ServerEvent
+		require.NoError(t, c.ReadJSON(&ev), "the reply never completed")
+		sc := ev.ServerContent
+		if sc == nil {
+			continue
+		}
+		require.False(t, sc.Interrupted, "think-time noise must not barge in")
+		if sc.TurnComplete {
+			return
+		}
+	}
+}
+
+// noPendingToolEngine reports that no function call is waiting, and holds its
+// only reply open until the test releases it.
+type noPendingToolEngine struct {
+	started chan struct{}
+	release chan struct{}
+}
+
+func (e *noPendingToolEngine) PushAudio(context.Context, []byte, Sink) error { return nil }
+
+func (e *noPendingToolEngine) CommitUserTurn(context.Context, Sink) (string, error) {
+	return "", nil
+}
+
+func (e *noPendingToolEngine) Respond(ctx context.Context, _ string, sink Sink) error {
+	close(e.started)
+	select {
+	case <-e.release:
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	return sink.TurnComplete(ctx)
+}
+
+func (e *noPendingToolEngine) SubmitToolResults(context.Context, []FunctionResponse, Sink) error {
+	return ErrNoPendingToolCalls
+}
+func (e *noPendingToolEngine) HasPendingToolCalls() bool                 { return false }
+func (e *noPendingToolEngine) UpdateTools(context.Context, []Tool) error { return nil }
+func (e *noPendingToolEngine) Close() error                              { return nil }
+
+// TestServerIgnoresAToolResponseWithNoPendingCall: a duplicate result, or one
+// for a call already closed because the caller spoke, must not cancel the
+// answer the caller is listening to.
+func TestServerIgnoresAToolResponseWithNoPendingCall(t *testing.T) {
+	engine := &noPendingToolEngine{started: make(chan struct{}), release: make(chan struct{})}
+	srv := &Server{
+		Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
+		Engine: func(context.Context, *Setup) (Engine, error) { return engine, nil },
+	}
+	ts := httptest.NewServer(srv)
+	t.Cleanup(ts.Close)
+	c := dial(t, ts, "", nil)
+	setupSession(t, c)
+
+	require.NoError(t, c.WriteJSON(ClientEvent{ClientContent: &ClientContent{
+		Turns:        []Content{{Role: "user", Parts: []Part{{Text: "订会议室"}}}},
+		TurnComplete: true,
+	}}))
+	select {
+	case <-engine.started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("the reply never started")
+	}
+
+	require.NoError(t, c.WriteJSON(ClientEvent{ToolResponse: &ToolResponse{
+		FunctionResponses: []FunctionResponse{{ID: "c1", Name: "book"}},
+	}}))
+	// Let the reader process the response while the reply is still running.
+	time.Sleep(200 * time.Millisecond)
+	close(engine.release)
+
+	// The reply must finish without an interruption frame in between.
+	for {
+		ev := readEvent(t, c)
+		sc := ev.ServerContent
+		if sc == nil {
+			continue
+		}
+		require.False(t, sc.Interrupted, "a stale tool response cancelled the reply")
+		if sc.TurnComplete {
+			return
+		}
+	}
+}
+
 // TestNewHandleIsURLSafeAndUnique: the handle travels in JSON as a tool-call
 // label; two calls in one session must not share one.
 func TestNewHandleIsURLSafeAndUnique(t *testing.T) {

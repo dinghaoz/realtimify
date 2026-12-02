@@ -211,6 +211,14 @@ func (p *Pipeline) Respond(ctx context.Context, userText string, sink Sink) erro
 // response is a duplicate.
 var ErrNoPendingToolCalls = errors.New("realtimify: no tool call is waiting for a result")
 
+// HasPendingToolCalls reports whether a function call emitted by this pipeline
+// is still waiting for the client's results.
+func (p *Pipeline) HasPendingToolCalls() bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return len(p.pending) > 0
+}
+
 // SubmitToolResults resumes the turn after the client ran its functions.
 func (p *Pipeline) SubmitToolResults(ctx context.Context, results []FunctionResponse, sink Sink) error {
 	p.mu.Lock()

@@ -362,7 +362,8 @@ func (s *session) pushAudio(engine Engine, pcm []byte) {
 		s.forwardAudio(engine, pcm)
 		return
 	}
-	speaking := s.assistantSpeaking()
+	speaking, pending := s.replyState()
+	s.ep.SetReplyPending(pending)
 	for _, ev := range s.ep.Push(pcm, speaking) {
 		switch ev.Kind {
 		case EndpointStart:
@@ -386,12 +387,16 @@ func (s *session) forwardAudio(engine Engine, pcm []byte) {
 	}
 }
 
-// assistantSpeaking reports whether the assistant's reply is audible to the
-// caller: an active turn that has already written audio.
-func (s *session) assistantSpeaking() bool {
+// replyState reports what the endpointer needs to know about the assistant:
+// whether its reply is audible to the caller, and whether one is being
+// generated but has not produced audio yet.
+func (s *session) replyState() (speaking, pending bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.turn != nil && s.turn.audio
+	if s.turn == nil {
+		return false, false
+	}
+	return s.turn.audio, !s.turn.audio
 }
 
 // markReplyAudio records the first frame of a reply so the endpointer can
@@ -483,6 +488,13 @@ func (s *session) handleToolResponse(tr *ToolResponse) bool {
 	}
 	engine := s.engineOrNil()
 	if engine == nil || len(tr.FunctionResponses) == 0 {
+		return true
+	}
+	if pending, ok := engine.(PendingToolCalls); ok && !pending.HasPendingToolCalls() {
+		// A duplicate response, or one for a call already closed because the
+		// caller spoke. Starting a turn would cancel the reply the caller is
+		// listening to and then immediately fail for lack of a pending call.
+		s.log.Info("tool response without a pending call", "results", len(tr.FunctionResponses))
 		return true
 	}
 	s.startTurn(func(ctx context.Context, sink Sink) error {

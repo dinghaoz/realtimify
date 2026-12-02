@@ -14,7 +14,9 @@ microphone audio continuously without bracketing it with
 opens a turn after 60 ms of speech, closes it after 1.6 s of silence, keeps
 600 ms of pre-roll so an interrupting sentence is not truncated, and raises the
 barge-in bar while the assistant is speaking (learning how much of the reply
-leaks back into the microphone). `Server.DisableEndpoint` turns this off and
+leaks back into the microphone). The same sustained-speech bar covers the think
+time before the reply's first audio, so a cough in that gap cannot cancel an
+answer the caller has never heard. `Server.DisableEndpoint` turns this off and
 requires the client to drive the boundaries.
 
 Internally it is three swappable stages:
@@ -88,7 +90,8 @@ The turn loop is provider-agnostic:
   client's `toolResponse` resumes the same turn, and the call/response pair is
   replayed to the model as history. If the caller speaks before the client
   answers, the open calls are closed as "not executed" so the history stays
-  valid for every later request;
+  valid for every later request; a later `toolResponse` that answers no open
+  call is dropped instead of interrupting the reply in progress;
 - `activityStart` during playback emits `interrupted` and stops synthesis;
   with server-side VAD the same happens when the caller simply talks over the
   reply — the client does not have to announce it;

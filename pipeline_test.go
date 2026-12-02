@@ -709,6 +709,25 @@ func TestPipelineClosesAFailedTurnOnce(t *testing.T) {
 	require.Equal(t, 1, session.closes, "the turn must be closed exactly once")
 }
 
+// TestPipelineReportsPendingToolCalls: the server asks before starting a turn
+// on a toolResponse, so the answer must flip exactly when the calls are opened
+// and consumed.
+func TestPipelineReportsPendingToolCalls(t *testing.T) {
+	llm := &fakeLLM{toolCalls: []FunctionCall{{ID: "c1", Name: "book"}}}
+	p := NewPipeline(Config{LLM: llm, TTS: &fakeTTS{}})
+	sink := &recordingSink{}
+	ctx := context.Background()
+
+	require.False(t, p.HasPendingToolCalls())
+	require.NoError(t, p.Respond(ctx, "订会议室", sink))
+	require.True(t, p.HasPendingToolCalls(), "the emitted call is waiting for its result")
+
+	llm.toolCalls = nil
+	results := []FunctionResponse{{ID: "c1", Name: "book", Response: json.RawMessage(`{"ok":true}`)}}
+	require.NoError(t, p.SubmitToolResults(ctx, results, sink))
+	require.False(t, p.HasPendingToolCalls(), "consumed results close the call")
+}
+
 // TestPipelineCloseClosesTheTTS: a provider may hold a warm vendor connection
 // (Volcengine TTS does); the session's engine close has to release it.
 func TestPipelineCloseClosesTheTTS(t *testing.T) {

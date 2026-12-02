@@ -148,8 +148,9 @@ const initialNoiseFloor = 0.004
 //
 // The thresholds mirror the browser page (web/index.html): energy per 20 ms
 // frame against an adaptive noise floor, a short onset while the assistant is
-// silent, a longer and echo-aware bar while it is speaking, a 1.6 s hangover,
-// and a pre-roll so an interrupting sentence is not truncated to its tail.
+// silent, a longer and echo-aware bar while it is speaking or generating a
+// reply, a 1.6 s hangover, and a pre-roll so an interrupting sentence is not
+// truncated to its tail.
 //
 // Push runs on the socket reader goroutine and must not block. The client may
 // also drive the boundaries itself (activityStart / activityEnd); call
@@ -164,6 +165,11 @@ type Endpointer struct {
 	// speaking is the previous frame's assistant-audible state, used to detect
 	// the start of a reply and recalibrate the echo reference.
 	speaking bool
+	// pending is set while the assistant is generating a reply that has not
+	// produced audio yet (the caller's "think time"). It raises the bar for
+	// opening a turn the same way speaking does, but there is no echo to learn
+	// from and nothing playing to shout over.
+	pending bool
 	// calibrate counts the opening frames of a reply that are assumed to be
 	// echo only.
 	calibrate int
@@ -207,6 +213,24 @@ func (e *Endpointer) Push(pcm16k []byte, speaking bool) []EndpointEvent {
 		events = append(events, e.frame(frame, speaking)...)
 	}
 	return events
+}
+
+// SetReplyPending tells the endpointer that the assistant is generating a reply
+// that has not produced audio yet — the gap between the caller's pause and the
+// first sound, which lasts as long as the LLM's time to first token.
+//
+// During that gap a short sound (a cough, a chair) must not cancel an answer
+// the caller has never heard, so opening a turn takes the same sustained speech
+// a barge-in does instead of the ordinary onset.
+func (e *Endpointer) SetReplyPending(pending bool) {
+	if pending == e.pending {
+		return
+	}
+	e.pending = pending
+	// Frames counted under one rule must not carry into the other: five voiced
+	// frames during think time are not three consecutive onset frames.
+	e.voiced, e.loud = 0, 0
+	e.pre = nil
 }
 
 // ClientTurnStarted records that the client sent activityStart: it owns this
@@ -261,11 +285,29 @@ func (e *Endpointer) frame(frame []byte, speaking bool) []EndpointEvent {
 		return nil
 	}
 
-	if !e.turnOpen && !speaking {
+	if !e.turnOpen && !speaking && !e.pending {
 		// The room noise is learned only while nobody is talking; otherwise a
 		// caller's voice would raise the floor and make the next pause unreachable.
 		e.noiseFloor = e.noiseFloor*0.97 + rms*0.03
 		e.echoRMS *= 0.9
+	}
+
+	if !e.turnOpen && !speaking && e.pending {
+		// A reply is being generated but nothing is audible yet: any sound is
+		// the room, not echo, and there is nothing playing to shout over. Only
+		// sustained speech opens a turn, so transients cannot cancel an answer
+		// the caller has not heard.
+		if rms > e.opts.BargeFloorRMS {
+			e.voiced++
+			e.addPre(frame)
+		} else {
+			e.voiced, e.loud = 0, 0
+			e.pre = nil
+		}
+		if e.voiced >= e.opts.BargeFrames {
+			return e.open()
+		}
+		return nil
 	}
 
 	if !e.turnOpen && speaking {

@@ -92,6 +92,16 @@ type SystemInstructionUpdater interface {
 	UpdateSystemInstruction(ctx context.Context, instruction string) error
 }
 
+// PendingToolCalls is an optional engine capability: whether a function call is
+// still waiting for results. The server uses it to drop a toolResponse that
+// answers no call — a duplicate, or a result for a call already closed because
+// the caller moved on — instead of interrupting the reply in progress. An
+// engine that cannot tell simply leaves the method off, and every toolResponse
+// starts a turn as before.
+type PendingToolCalls interface {
+	HasPendingToolCalls() bool
+}
+
 type errString string
 
 func (e errString) Error() string { return string(e) }

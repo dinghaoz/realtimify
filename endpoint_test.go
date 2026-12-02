@@ -87,6 +87,25 @@ func TestEndpointerUnmistakablyLoudSpeechBargesInFast(t *testing.T) {
 	require.Equal(t, EndpointStart, opened[0].Kind)
 }
 
+// TestEndpointerWaitsOutThinkTimeNoise: between the caller's pause and the
+// reply's first audio nothing is playing, so a short sound is the room — not a
+// barge-in. Opening a turn takes sustained speech, and even a loud transient
+// does not shortcut it.
+func TestEndpointerWaitsOutThinkTimeNoise(t *testing.T) {
+	ep := NewEndpointer(EndpointOptions{})
+	ep.SetReplyPending(true)
+
+	require.Empty(t, pushFrames(ep, 3, 0.1, false), "a 60 ms transient must not cancel a reply nobody heard")
+	require.Empty(t, pushFrames(ep, 8, 0.1, false), "the barge-in bar applies, not the onset bar")
+	opened := pushFrames(ep, 1, 0.1, false)
+	require.Equal(t, EndpointStart, opened[0].Kind, "sustained speech still opens the turn")
+
+	loud := NewEndpointer(EndpointOptions{})
+	loud.SetReplyPending(true)
+	require.Empty(t, pushFrames(loud, 3, 0.3, false),
+		"there is nothing playing to shout over, so the loud shortcut does not apply")
+}
+
 // TestEndpointerForwardsEverythingInAClientTurn: a client that sends
 // activityStart owns the turn; the endpointer must relay every frame instead of
 // gating on energy and must not close the turn on silence.

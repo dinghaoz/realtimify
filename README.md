@@ -19,6 +19,15 @@ time before the reply's first audio, so a cough in that gap cannot cancel an
 answer the caller has never heard. `Server.DisableEndpoint` turns this off and
 requires the client to drive the boundaries.
 
+Energy knows when the room went quiet, not when the sentence ended. A recognizer
+that reports its own end of utterance — BytePlus calls it a definite result —
+ends the turn on the next microphone chunk instead of waiting out the 1.6 s
+hangover, which is the same answer a semantic end-of-turn model gives. The
+signal is bound to the utterance it was produced for: one that arrives after the
+caller has already started the next sentence is dropped. A browser streams
+microphone audio continuously, so the early end costs one chunk; a client that
+stops sending falls back to the hangover.
+
 Internally it is three swappable stages:
 
 ```
@@ -77,6 +86,14 @@ barge-in by recognition rather than by energy. `PendingToolCalls`
 (`HasPendingToolCalls`) lets the server drop a `toolResponse` that answers no
 open call instead of interrupting the reply in progress. An engine that does not
 implement them keeps the simpler behavior.
+
+A third, on the recognizer side, is `ASREndSignal` (`ASRSessionHandle.Ended`):
+the recognizer's own end-of-utterance decision (BytePlus' definite result) is
+reported to the sink through `UtteranceEndSink` (`UserUtteranceEnded`), which
+lets the server close its VAD turn before the hangover. The call carries the
+utterance it belongs to, so a late signal cannot close the next sentence.
+Volcengine's streaming ASR does not produce this signal; its turns keep ending
+on energy.
 
 A provider is ~20 lines. Speech synthesis, for example:
 

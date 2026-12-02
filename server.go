@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
 
@@ -189,6 +190,11 @@ type session struct {
 	// ep detects the caller's utterance boundaries. It is nil when the server
 	// is configured for client-driven boundaries only.
 	ep *Endpointer
+	// speechEndedFor records the endpointer utterance a recognizer reported as
+	// finished. The reader closes that turn on its next chunk; 0 means nothing
+	// is pending. Binding the signal to a sequence keeps a stale one from
+	// closing the utterance that replaced it.
+	speechEndedFor atomic.Uint64
 }
 
 type activeTurn struct {
@@ -392,10 +398,38 @@ func (s *session) pushAudio(engine Engine, pcm []byte) {
 			s.commitUserTurn()
 		}
 	}
+	// The recognizer may have decided this utterance is over before the energy
+	// hangover would.
+	s.endUtteranceByRecognition()
+}
+
+// endUtteranceByRecognition closes the open turn when the recognizer reported
+// its end of speech. The signal carries the utterance it belongs to: one that
+// arrives after the caller already moved on must not close the turn that
+// replaced it. It reports whether it closed a turn.
+func (s *session) endUtteranceByRecognition() bool {
+	seq := s.speechEndedFor.Swap(0)
+	if seq == 0 || s.ep == nil || s.ep.UtteranceSeq() != seq {
+		return false
+	}
+	if !s.ep.SpeechEnded() {
+		return false
+	}
+	s.log.Info("utterance ended by recognition")
+	s.commitUserTurn()
+	return true
 }
 
 func (s *session) forwardAudio(engine Engine, pcm []byte) {
-	if err := engine.PushAudio(s.ctx, pcm, &turnSink{s: s, id: 0}); err != nil {
+	// The sink carries the utterance it belongs to, so an end-of-utterance
+	// signal the engine reports later is matched to this turn, not to whatever
+	// is open when it finally arrives.
+	var utterance uint64
+	if s.ep != nil {
+		utterance = s.ep.UtteranceSeq()
+	}
+	sink := &turnSink{s: s, id: 0, utterance: utterance}
+	if err := engine.PushAudio(s.ctx, pcm, sink); err != nil {
 		// A vendor hiccup must not end the conversation: the pipeline drops the
 		// broken stream and the next frame opens a new one. Worst case the
 		// utterance commits empty, which the caller already handles.
@@ -777,6 +811,9 @@ type turnSink struct {
 	id         uint64
 	done       bool // turnComplete already sent
 	audioBytes int  // reply audio written for this turn
+	// utterance is the endpointer utterance this sink was created in. It is 0
+	// when the server does not detect boundaries itself.
+	utterance uint64
 }
 
 func (t *turnSink) UserTranscription(ctx context.Context, text string, final bool) error {
@@ -791,6 +828,18 @@ func (t *turnSink) UserTranscription(ctx context.Context, text string, final boo
 	return t.s.sendUnless(ctx, ServerEvent{ServerContent: &ServerContent{
 		InputTranscription: &Transcription{Text: text},
 	}})
+}
+
+// UserUtteranceEnded records that the recognizer finished this utterance on its
+// own. The reader closes the turn on its next chunk; carrying the utterance
+// means a signal that arrives after the caller moved on is dropped instead of
+// cutting the new utterance short.
+func (t *turnSink) UserUtteranceEnded(_ context.Context) error {
+	if t.utterance == 0 {
+		return nil
+	}
+	t.s.speechEndedFor.Store(t.utterance)
+	return nil
 }
 
 // UserTranscriptionReplace renders a corrected recognition line in place.

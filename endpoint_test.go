@@ -181,3 +181,36 @@ func TestEndpointerReassemblesSplitChunks(t *testing.T) {
 	}
 	require.Equal(t, audio, got, "the lead-in replay and the following frames must not duplicate audio")
 }
+
+// TestEndpointerClosesAVADTurnWhenRecognitionSaysTheSpeechEnded: the recognizer
+// can decide the caller finished long before 1.6 s of silence has passed. The
+// turn closes immediately, and the mute window the close arms still keeps the
+// next few frames from re-opening it.
+func TestEndpointerClosesAVADTurnWhenRecognitionSaysTheSpeechEnded(t *testing.T) {
+	ep := NewEndpointer(EndpointOptions{})
+	pushFrames(ep, 3, 0.1, false)
+	require.EqualValues(t, 1, ep.UtteranceSeq())
+
+	require.True(t, ep.SpeechEnded(), "recognition ends the turn it detected")
+	require.False(t, ep.SpeechEnded(), "a second signal is a no-op")
+	require.EqualValues(t, 1, ep.UtteranceSeq(), "closing does not renumber the utterance")
+	require.Empty(t, pushFrames(ep, 15, 0.1, false), "the mute window still suppresses the next opener")
+
+	// The caller speaks again: a fresh utterance, a fresh number.
+	require.Equal(t, EndpointStart, pushFrames(ep, 3, 0.1, false)[0].Kind)
+	require.EqualValues(t, 2, ep.UtteranceSeq())
+}
+
+// TestEndpointerLeavesClientOwnedTurnsToTheClient: activityStart means the
+// caller owns the boundary (push-to-talk may hold the button); a recognizer's
+// end-of-utterance must not close that turn behind the client's back.
+func TestEndpointerLeavesClientOwnedTurnsToTheClient(t *testing.T) {
+	ep := NewEndpointer(EndpointOptions{})
+	ep.ClientTurnStarted()
+	pushFrames(ep, 5, 0.1, false)
+	require.EqualValues(t, 1, ep.UtteranceSeq())
+
+	require.False(t, ep.SpeechEnded(), "the client decides when its turn ends")
+	require.Equal(t, []EndpointKind{EndpointAudio}, kinds(pushFrames(ep, 1, 0.1, false)),
+		"the turn is still open and forwarding")
+}

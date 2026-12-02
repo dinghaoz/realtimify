@@ -43,6 +43,17 @@ type Sink interface {
 	TurnComplete(ctx context.Context) error
 }
 
+// UtteranceEndSink is a Sink that can be told the recognizer finished with the
+// caller's utterance while the microphone stream is still open. The server ends
+// the turn it owns on that signal instead of waiting for its silence hangover.
+//
+// The call is reporting, not commanding: a signal that arrives for an utterance
+// the session already closed must be ignored, which the server does by binding
+// it to the utterance it was opened in.
+type UtteranceEndSink interface {
+	UserUtteranceEnded(ctx context.Context) error
+}
+
 // TranscriptReplacer is a Sink that can show a corrected transcript line.
 // Recognition sometimes revises words it already reported ("今天天汽" →
 // "今天天气"); that cannot be expressed as an appended fragment. A sink that

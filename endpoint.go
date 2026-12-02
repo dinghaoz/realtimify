@@ -3,6 +3,7 @@ package realtimify
 import (
 	"encoding/binary"
 	"math"
+	"sync/atomic"
 )
 
 // EndpointKind classifies one decision the endpointer makes about the
@@ -183,6 +184,13 @@ type Endpointer struct {
 	mute   int
 	frames int
 	pre    [][]byte
+
+	// opened numbers the utterances this endpointer opened. It lets a signal
+	// that arrives later be matched to the utterance it belongs to: a stale
+	// "speech ended" must never close the next turn. It is atomic because the
+	// signal is consumed on the reader goroutine while a recognizer produces it
+	// on its own.
+	opened atomic.Uint64
 }
 
 // NewEndpointer builds an endpointer. Zero-valued option fields take their
@@ -233,6 +241,28 @@ func (e *Endpointer) SetReplyPending(pending bool) {
 	e.pre = nil
 }
 
+// UtteranceSeq returns the number of the utterance currently being detected
+// (0 before the first one). A signal about an utterance carries the sequence it
+// was observed in, so the reader can tell it apart from one for a turn the
+// caller has already moved past.
+func (e *Endpointer) UtteranceSeq() uint64 {
+	return e.opened.Load()
+}
+
+// SpeechEnded closes the open turn because the recognizer decided the caller
+// has finished speaking, without waiting for the silence hangover. It reports
+// whether it closed anything.
+//
+// A turn the client opened with activityStart is left alone: the caller owns
+// that boundary and may be holding a push-to-talk button.
+func (e *Endpointer) SpeechEnded() bool {
+	if !e.turnOpen || e.clientTurn {
+		return false
+	}
+	e.close()
+	return true
+}
+
 // ClientTurnStarted records that the client sent activityStart: it owns this
 // utterance's boundaries, so the endpointer forwards audio but does not close
 // the turn on silence.
@@ -241,6 +271,7 @@ func (e *Endpointer) ClientTurnStarted() {
 		e.clientTurn = true
 		return
 	}
+	e.opened.Add(1)
 	e.turnOpen = true
 	e.clientTurn = true
 	e.frames, e.silent, e.voiced, e.loud = 0, 0, 0, 0
@@ -384,6 +415,7 @@ func (e *Endpointer) frame(frame []byte, speaking bool) []EndpointEvent {
 
 // open starts an endpointer-owned turn and replays the lead-in that opened it.
 func (e *Endpointer) open() []EndpointEvent {
+	e.opened.Add(1)
 	e.turnOpen = true
 	e.clientTurn = false
 	e.frames, e.silent, e.voiced, e.loud = 0, 0, 0, 0

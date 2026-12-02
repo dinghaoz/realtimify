@@ -34,6 +34,18 @@ type ASRSessionHandle interface {
 	Close() error
 }
 
+// ASREndSignal is an optional ASRSessionHandle capability: Ended is closed when
+// the recognizer itself decides the utterance is over, before the client asks
+// for the final (BytePlus' "definite" result). The server closes a turn it
+// opened on that signal instead of waiting out the 1.6 s silence hangover, which
+// is the same answer a semantic end-of-turn model gives: the words are over,
+// not merely the energy.
+//
+// It must be safe to call from any goroutine and after Close.
+type ASREndSignal interface {
+	Ended() <-chan struct{}
+}
+
 // TTS synthesizes one clause into audio.
 type TTS interface {
 	// Speak streams audio for text. onPCM is called with successive PCM

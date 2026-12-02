@@ -736,6 +736,72 @@ func TestPipelineReportsPartialsOnlyWithASTreamingRecognizer(t *testing.T) {
 	require.True(t, NewPipeline(Config{ASR: &fakeASRFactory{}}).ReportsPartials())
 }
 
+// TestPipelineReportsTheRecognizersEndOfUtterance: a recognizer that decides on
+// its own that the caller has finished (BytePlus' definite result) hands that
+// decision to the sink, which is what lets the server close the turn without
+// waiting out its silence hangover.
+func TestPipelineReportsTheRecognizersEndOfUtterance(t *testing.T) {
+	factory := &fakeASRFactory{}
+	p := NewPipeline(Config{ASR: factory, LLM: &fakeLLM{fragments: []string{"好。"}}, TTS: &fakeTTS{}})
+	sink := &recordingSink{utteranceEnded: make(chan struct{}, 1)}
+	ctx := context.Background()
+	t.Cleanup(func() { _ = p.Close() })
+
+	require.NoError(t, p.PushAudio(ctx, []byte("audio"), sink))
+	session := factory.session
+	require.NotNil(t, session)
+	close(session.ended)
+
+	select {
+	case <-sink.utteranceEnded:
+	case <-time.After(2 * time.Second):
+		t.Fatal("the pipeline did not report the recognizer's end of utterance")
+	}
+}
+
+// TestPipelineDropsAnEndSignalAfterTheTurnWasCommitted: the recognizer can
+// report its end just as the session commits the utterance. The signal must not
+// reach the sink for a turn that is already over — the next utterance would be
+// closed by it.
+func TestPipelineDropsAnEndSignalAfterTheTurnWasCommitted(t *testing.T) {
+	factory := &fakeASRFactory{}
+	p := NewPipeline(Config{ASR: factory, LLM: &fakeLLM{fragments: []string{"好。"}}, TTS: &fakeTTS{}})
+	sink := &recordingSink{utteranceEnded: make(chan struct{}, 1)}
+	ctx := context.Background()
+	t.Cleanup(func() { _ = p.Close() })
+
+	require.NoError(t, p.PushAudio(ctx, []byte("audio"), sink))
+	session := factory.session
+	_, err := p.CommitUserTurn(ctx, sink)
+	require.NoError(t, err)
+	close(session.ended)
+
+	select {
+	case <-sink.utteranceEnded:
+		t.Fatal("an end signal for a committed turn reached the sink")
+	case <-time.After(200 * time.Millisecond):
+	}
+}
+
+// TestPipelineStopsWatchingForTheEndWhenClosed: closing the session must not
+// leave a watcher that reports into a torn-down connection.
+func TestPipelineStopsWatchingForTheEndWhenClosed(t *testing.T) {
+	factory := &fakeASRFactory{}
+	p := NewPipeline(Config{ASR: factory, LLM: &fakeLLM{fragments: []string{"好。"}}})
+	sink := &recordingSink{utteranceEnded: make(chan struct{}, 1)}
+
+	require.NoError(t, p.PushAudio(context.Background(), []byte("audio"), sink))
+	session := factory.session
+	require.NoError(t, p.Close())
+	close(session.ended)
+
+	select {
+	case <-sink.utteranceEnded:
+		t.Fatal("the end signal was reported after the pipeline closed")
+	case <-time.After(200 * time.Millisecond):
+	}
+}
+
 // TestPipelineCloseClosesTheTTS: a provider may hold a warm vendor connection
 // (Volcengine TTS does); the session's engine close has to release it.
 func TestPipelineCloseClosesTheTTS(t *testing.T) {
@@ -759,6 +825,10 @@ type recordingSink struct {
 	usageFrames   []UsageMetadata
 	turnComplete  bool
 	onAudio       func()
+	// utteranceEnded receives one value per end-of-utterance report from the
+	// recognizer. A nil channel means reports are ignored, which is also what a
+	// sink that does not implement UtteranceEndSink does.
+	utteranceEnded chan struct{}
 }
 
 func (r *recordingSink) UserTranscription(_ context.Context, text string, _ bool) error {
@@ -794,6 +864,16 @@ func (r *recordingSink) Usage(_ context.Context, usage UsageMetadata) error {
 
 func (r *recordingSink) TurnComplete(context.Context) error {
 	r.turnComplete = true
+	return nil
+}
+
+func (r *recordingSink) UserUtteranceEnded(context.Context) error {
+	if r.utteranceEnded != nil {
+		select {
+		case r.utteranceEnded <- struct{}{}:
+		default:
+		}
+	}
 	return nil
 }
 
@@ -849,7 +929,7 @@ type fakeASRFactory struct {
 func (f *fakeASRFactory) Open(_ context.Context, opts ASROptions, onPartial func(string) error) (ASRSessionHandle, error) {
 	f.opened++
 	f.lastOpts = opts
-	f.session = &fakeASRSession{onPartial: onPartial}
+	f.session = &fakeASRSession{onPartial: onPartial, ended: make(chan struct{})}
 	f.sessions = append(f.sessions, f.session)
 	return f.session, nil
 }
@@ -863,7 +943,11 @@ type fakeASRSession struct {
 	pushed    int
 	closed    bool
 	closes    int
+	// ended is the recognizer's own end-of-utterance signal (ASREndSignal).
+	ended chan struct{}
 }
+
+func (s *fakeASRSession) Ended() <-chan struct{} { return s.ended }
 
 func (s *fakeASRSession) Push(_ context.Context, pcm []byte) error {
 	if s.pushHook != nil {

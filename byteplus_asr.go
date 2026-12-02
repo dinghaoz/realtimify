@@ -69,6 +69,12 @@ type ASRSession struct {
 	finalCh  chan string
 	errMu    sync.Mutex
 	err      error
+	// ended is closed when the vendor finalizes the utterance (a definite
+	// result), which lets the server close the caller's turn without waiting
+	// out its silence hangover. A socket error does not close it: an utterance
+	// that failed is not one the vendor decided had ended.
+	ended     chan struct{}
+	endedOnce sync.Once
 
 	// lastText is the newest transcript the server reported. It is the best
 	// available answer when the final frame does not arrive in time.
@@ -148,6 +154,7 @@ func (b *BytePlusASR) Open(ctx context.Context, opts ASROptions, onPartial func(
 		conn:     conn,
 		readDone: make(chan struct{}),
 		finalCh:  make(chan string, 1),
+		ended:    make(chan struct{}),
 	}
 	go s.readLoop(onPartial)
 	return s, nil
@@ -204,6 +211,12 @@ func (s *ASRSession) Finish(ctx context.Context) (string, error) {
 		// available, and waiting longer would wedge the session's frame loop.
 		return s.LastText(), nil
 	}
+}
+
+// Ended implements ASREndSignal: it is closed once the vendor reports the
+// utterance as definite, either on its own or in answer to Finish.
+func (s *ASRSession) Ended() <-chan struct{} {
+	return s.ended
 }
 
 // LastText returns the newest transcript seen so far.
@@ -292,6 +305,7 @@ func (s *ASRSession) readLoop(onPartial func(text string) error) {
 			case s.finalCh <- s.LastText():
 			default:
 			}
+			s.endedOnce.Do(func() { close(s.ended) })
 			return
 		}
 	}

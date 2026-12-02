@@ -37,7 +37,14 @@ type Pipeline struct {
 type asrTurn struct {
 	handle ASRSessionHandle
 	spoken string
+	// done is closed when the turn is committed, dropped, or the pipeline
+	// closes, so the end-of-utterance watcher stops before it can report a
+	// signal for a turn that is already over.
+	done chan struct{}
+	once sync.Once
 }
+
+func (t *asrTurn) finish() { t.once.Do(func() { close(t.done) }) }
 
 // NewPipeline builds a pipeline from its configuration.
 func NewPipeline(cfg Config) *Pipeline {
@@ -60,7 +67,7 @@ func (p *Pipeline) PushAudio(ctx context.Context, pcm16k []byte, sink Sink) erro
 			p.asrMu.Unlock()
 			return errors.New("realtimify: pipeline has no ASR configured")
 		}
-		turn := &asrTurn{}
+		turn := &asrTurn{done: make(chan struct{})}
 		session, err := p.cfg.ASR.Open(ctx, p.cfg.ASROptions, func(text string) error {
 			return p.reportTranscript(ctx, turn, sink, text)
 		})
@@ -70,6 +77,13 @@ func (p *Pipeline) PushAudio(ctx context.Context, pcm16k []byte, sink Sink) erro
 		}
 		turn.handle = session
 		p.asr = turn
+		// A recognizer that decides the utterance is over on its own (BytePlus'
+		// definite result) hands the turn back early. The watcher holds the sink
+		// of the frame that opened the utterance, so the signal is bound to that
+		// utterance and cannot close the next one.
+		if ender, ok := session.(ASREndSignal); ok {
+			go p.watchUtteranceEnd(ctx, turn, ender.Ended(), sink)
+		}
 	}
 	turn := p.asr
 	p.asrMu.Unlock()
@@ -86,6 +100,7 @@ func (p *Pipeline) PushAudio(ctx context.Context, pcm16k []byte, sink Sink) erro
 		}
 		p.asrMu.Unlock()
 		if owned {
+			turn.finish()
 			_ = turn.handle.Close()
 		}
 		return err
@@ -106,6 +121,7 @@ func (p *Pipeline) CommitUserTurn(ctx context.Context, sink Sink) (string, error
 	if turn == nil {
 		return "", nil
 	}
+	defer turn.finish()
 	defer func() { _ = turn.handle.Close() }()
 
 	text, err := turn.handle.Finish(ctx)
@@ -139,6 +155,32 @@ func (p *Pipeline) spokenOf(turn *asrTurn) string {
 	p.asrMu.Lock()
 	defer p.asrMu.Unlock()
 	return turn.spoken
+}
+
+// watchUtteranceEnd hands the recognizer's own end-of-utterance decision to the
+// sink. It stops as soon as the turn is over, and re-checks ownership just
+// before reporting: a commit may have taken the turn between the signal and
+// this point. The sink still guards against a late signal itself (it belongs to
+// one utterance), so the two together make a stale "end" harmless.
+func (p *Pipeline) watchUtteranceEnd(ctx context.Context, turn *asrTurn, ended <-chan struct{}, sink Sink) {
+	select {
+	case <-ended:
+	case <-turn.done:
+		return
+	case <-ctx.Done():
+		return
+	}
+	p.asrMu.Lock()
+	current := p.asr == turn
+	p.asrMu.Unlock()
+	if !current {
+		return
+	}
+	if endSink, ok := sink.(UtteranceEndSink); ok {
+		// Reporting only: the sink owns what to do with a signal for an
+		// utterance it has already closed.
+		_ = endSink.UserUtteranceEnded(ctx)
+	}
 }
 
 // reportTranscript sends the part of a running transcript the client has not
@@ -357,6 +399,7 @@ func (p *Pipeline) Close() error {
 	p.asrMu.Unlock()
 	var errs []error
 	if turn != nil {
+		turn.finish()
 		errs = append(errs, turn.handle.Close())
 	}
 	if closer, ok := p.cfg.TTS.(io.Closer); ok {

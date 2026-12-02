@@ -124,6 +124,55 @@ func TestBytePlusASRSocketDeathMidUtteranceIsAnError(t *testing.T) {
 	require.Equal(t, "你好", text, "the newest partial is still the best answer")
 }
 
+// TestBytePlusASRSignalsTheEndOfAnUtterance: a definite utterance means the
+// vendor heard the end of the caller's speech, before any final packet is sent.
+// The session exposes it so the server can close the turn instead of waiting
+// out its own silence hangover.
+func TestBytePlusASRSignalsTheEndOfAnUtterance(t *testing.T) {
+	asr := fakeSAUCServer(t, func(conn *websocket.Conn) {
+		_ = conn.WriteMessage(websocket.BinaryMessage,
+			saucFrame(saucTypeServer, 0, saucSerialization, 0,
+				[]byte(`{"result":{"text":"把灯打开","utterances":[{"text":"把灯打开","definite":true}]}}`)))
+	})
+
+	handle, err := asr.Open(context.Background(), ASROptions{}, nil)
+	require.NoError(t, err)
+	session := handle.(*ASRSession)
+	t.Cleanup(func() { _ = session.Close() })
+	require.NoError(t, session.Push(context.Background(), []byte("audio")))
+
+	select {
+	case <-session.Ended():
+	case <-time.After(2 * time.Second):
+		t.Fatal("a definite result must signal the end of the utterance")
+	}
+	require.Equal(t, "把灯打开", session.LastText())
+}
+
+// TestBytePlusASRSocketDeathIsNotAnEndOfUtterance: an utterance that failed is
+// not one the vendor decided had ended. Reporting it as one would make the
+// server commit a half-recognized sentence as if the caller had stopped.
+func TestBytePlusASRSocketDeathIsNotAnEndOfUtterance(t *testing.T) {
+	asr := fakeSAUCServer(t, func(conn *websocket.Conn) {
+		_ = conn.WriteMessage(websocket.BinaryMessage,
+			saucFrame(saucTypeServer, 0, saucSerialization, 0, []byte(`{"result":{"text":"你好"}}`)))
+		_ = conn.Close()
+	})
+
+	handle, err := asr.Open(context.Background(), ASROptions{}, nil)
+	require.NoError(t, err)
+	session := handle.(*ASRSession)
+	t.Cleanup(func() { _ = session.Close() })
+	_ = session.Push(context.Background(), []byte("audio"))
+	require.Eventually(t, func() bool { return session.Err() != nil }, 2*time.Second, 10*time.Millisecond)
+
+	select {
+	case <-session.Ended():
+		t.Fatal("a dead socket is not an end of utterance")
+	case <-time.After(200 * time.Millisecond):
+	}
+}
+
 // TestBytePlusASRErrorFrameKeepsTheVendorMessage: error frames carry a code
 // before the payload length; reading the code as a length used to replace the
 // vendor's message with a framing error.

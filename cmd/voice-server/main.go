@@ -252,6 +252,11 @@ func loadScript(path, userText, reply string, audioMS, chunkMS, ttfbMS int, loop
 		if script.TTFBMS == 0 {
 			script.TTFBMS = ttfbMS
 		}
+		// The flag is the only way to ask the file's script to loop; the JSON
+		// field alone would make "-loop -script x.json" silently do nothing.
+		if loop {
+			script.Loop = true
+		}
 		return script, nil
 	}
 	return realtimify.Script{

@@ -23,6 +23,11 @@ const (
 	// bytePlusASRWriteTimeout bounds one write: gorilla does not impose one and
 	// a peer that stops reading would otherwise hold the session mutex forever.
 	bytePlusASRWriteTimeout = 10 * time.Second
+	// bytePlusASRDefaultEndWindow is the vendor-side endpointing window: after
+	// this much silence the vendor finalizes the utterance by itself. 800 ms
+	// matches Gemini Live's default silenceDurationMs range and lands the turn
+	// about 0.8 s before the server's own 1.6 s hangover.
+	bytePlusASRDefaultEndWindow = 800
 )
 
 // bytePlusASRFinalTimeout bounds the wait for the vendor's definite frame.
@@ -57,6 +62,10 @@ type BytePlusASR struct {
 	// Language is the default hint ("zh-CN", "en-US", ...) used when
 	// ASROptions.Language is empty. Empty auto-detects.
 	Language string
+	// EndWindowMS is how much silence the vendor waits before it finalizes the
+	// utterance on its own (a definite result), ending the server's turn early.
+	// Zero uses bytePlusASRDefaultEndWindow.
+	EndWindowMS int
 }
 
 // ASRSession is one open recognition stream.
@@ -122,6 +131,10 @@ func (b *BytePlusASR) Open(ctx context.Context, opts ASROptions, onPartial func(
 	if sampleRate <= 0 {
 		sampleRate = InputSampleRate
 	}
+	endWindow := b.EndWindowMS
+	if endWindow <= 0 {
+		endWindow = bytePlusASRDefaultEndWindow
+	}
 	req := map[string]any{
 		"user":  map[string]any{"uid": "realtimify"},
 		"audio": map[string]any{"format": "pcm", "sample_rate": sampleRate, "channel": 1, "bits": 16, "codec": "raw"},
@@ -131,6 +144,11 @@ func (b *BytePlusASR) Open(ctx context.Context, opts ASROptions, onPartial func(
 			"model_name":      model,
 			"result_type":     "full",
 			"show_utterances": true,
+			// Endpointing on the vendor side: after this much silence the
+			// vendor finalizes the utterance by itself and reports it as
+			// definite, which the server turns into an early end of turn
+			// instead of waiting out its own 1.6 s hangover.
+			"end_window_size": endWindow,
 		},
 	}
 	language := opts.Language

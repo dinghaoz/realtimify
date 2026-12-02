@@ -23,10 +23,13 @@ Energy knows when the room went quiet, not when the sentence ended. A recognizer
 that reports its own end of utterance — BytePlus calls it a definite result —
 ends the turn on the next microphone chunk instead of waiting out the 1.6 s
 hangover, which is the same answer a semantic end-of-turn model gives. The
-signal is bound to the utterance it was produced for: one that arrives after the
-caller has already started the next sentence is dropped. A browser streams
-microphone audio continuously, so the early end costs one chunk; a client that
-stops sending falls back to the hangover.
+shipped BytePlus ASR turns the vendor's endpointing on (`end_window_size`,
+`BytePlusASR.EndWindowMS`, default 800 ms), so a real turn ends ~0.7 s of
+silence after the last word instead of 1.6 s. The signal is bound to the
+utterance it was produced for: one that arrives after the caller has already
+started the next sentence is dropped. A browser streams microphone audio
+continuously, so the early end costs one chunk; a client that stops sending
+falls back to the hangover.
 
 Internally it is three swappable stages:
 
@@ -266,6 +269,14 @@ speech and silence alone and answer.
 ```bash
 BYTEPLUS_API_KEY=... DEEPSEEK_API_KEY=... \
   go test -tags livee2e -run LiveServerVAD -v -timeout 5m
+```
+
+The vendor contract behind the early end has its own probe: synthesized speech,
+then silence and **no** last packet — BytePlus must finalize the utterance inside
+its 800 ms window on its own.
+
+```bash
+BYTEPLUS_API_KEY=... go test -tags livee2e -run LiveBytePlusEnds -v -timeout 2m
 ```
 
 The 豆包 (Volcengine) stack and any OpenAI-compatible model have their own

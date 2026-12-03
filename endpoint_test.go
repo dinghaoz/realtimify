@@ -73,7 +73,68 @@ func TestEndpointerBargeInWaitsForSpeechOverTheEcho(t *testing.T) {
 	require.Empty(t, pushFrames(ep, 11, 0.1, true), "11 frames are below the barge-in bar")
 	opened := pushFrames(ep, 1, 0.1, true)
 	require.Equal(t, EndpointStart, opened[0].Kind)
-	require.Len(t, opened, 13, "start plus the 12 frames that qualified")
+	// The lead-in is every audible frame, capped at PreRollFrames — not only
+	// the frames that passed the gate. See TestEndpointerBargeInKeepsTheQuietOnset.
+	require.Len(t, opened, 1+DefaultEndpointOptions().PreRollFrames)
+}
+
+// TestEndpointerBargeInKeepsTheQuietOnset: a caller who interrupts starts
+// below the barge gate — the browser's echo canceller eats part of the onset,
+// and it competes with the speaker — which is why buffering only gate-passing
+// frames truncated "巴菲特家族是干什么的" to "族是干什么的".
+func TestEndpointerBargeInKeepsTheQuietOnset(t *testing.T) {
+	ep := NewEndpointer(EndpointOptions{})
+	require.Empty(t, pushFrames(ep, 15, 0.02, true), "the reply's opening calibrates the echo")
+
+	const quiet = 0.012 // audible, but below the 0.03 barge gate
+	require.Empty(t, pushFrames(ep, 10, quiet, true), "the onset does not interrupt by itself")
+	opened := pushFrames(ep, 12, 0.1, true)
+	require.Equal(t, EndpointStart, opened[0].Kind)
+
+	lead := opened[1:]
+	require.Len(t, lead, 22, "10 quiet onset frames plus the 12 that opened the turn")
+	require.Equal(t, pcmFrame(quiet), lead[0].PCM,
+		"the lead-in starts at the caller's first audible syllable")
+	require.Equal(t, pcmFrame(0.1), lead[21].PCM)
+}
+
+// TestEndpointerBargeInCountsThroughSyllableGaps: speech is not continuous.
+// When the count demanded BargeFrames *consecutive* frames over the gate it
+// only completed at the first stretch of connected speech — usually a second
+// into the sentence, long after the 600 ms pre-roll had rolled past the
+// caller's first word. That is "巴菲特家" missing from "巴菲特家族是干什么的".
+func TestEndpointerBargeInCountsThroughSyllableGaps(t *testing.T) {
+	ep := NewEndpointer(EndpointOptions{})
+	require.Empty(t, pushFrames(ep, 15, 0.02, true), "the reply's opening calibrates the echo")
+
+	// Four groups of three speech frames, each followed by a one-frame
+	// syllable gap well under QuietRMS. Twelve voiced frames spread over
+	// 300 ms: enough speech, no 240 ms stretch without a pause.
+	var opened []EndpointEvent
+	for group := 0; ; group++ {
+		if opened = pushFrames(ep, 3, 0.1, true); len(opened) > 0 {
+			break
+		}
+		require.Empty(t, pushFrames(ep, 1, 0.004, true))
+		require.Less(t, group, 8, "the barge-in never opened")
+	}
+	require.Equal(t, EndpointStart, opened[0].Kind)
+	require.Len(t, opened, 1+15, "the lead-in is the whole sentence, gaps included")
+	require.Equal(t, pcmFrame(0.1), opened[1].PCM)
+	require.Equal(t, pcmFrame(0.004), opened[4].PCM, "the syllable gap is replayed too")
+}
+
+// TestEndpointerBargeInForgetsALongPause: the dip tolerance is not a free pass
+// to accumulate unrelated sounds — once the caller has actually stopped for
+// longer than CandidateDipFrames, the count restarts.
+func TestEndpointerBargeInForgetsALongPause(t *testing.T) {
+	ep := NewEndpointer(EndpointOptions{})
+	require.Empty(t, pushFrames(ep, 15, 0.02, true))
+
+	require.Empty(t, pushFrames(ep, 8, 0.1, true), "eight frames are below the bar")
+	require.Empty(t, pushFrames(ep, 9, 0.02, true), "a 180 ms pause exceeds the tolerance")
+	require.Empty(t, pushFrames(ep, 3, 0.1, true), "the count restarted at zero")
+	require.Equal(t, EndpointStart, pushFrames(ep, 9, 0.1, true)[0].Kind)
 }
 
 // TestEndpointerUnmistakablyLoudSpeechBargesInFast: four frames at a level no

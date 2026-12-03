@@ -41,6 +41,12 @@ type EndpointOptions struct {
 	// BargeFrames is how many consecutive speech frames over the learned echo
 	// open a turn while the assistant is speaking (12 x 20 ms = 240 ms).
 	BargeFrames int
+	// CandidateDipFrames is how long a pause inside a candidate barge-in may
+	// last before the count restarts (8 x 20 ms = 160 ms). Speech dips below
+	// the gate between syllables; requiring consecutive frames would only be
+	// satisfied at the first stretch of connected speech, which is usually
+	// later than the pre-roll can reach back.
+	CandidateDipFrames int
 	// LoudFrames is the shortcut for unmistakably loud speech (4 x 20 ms).
 	LoudFrames int
 	// HangoverFrames is how much silence closes a turn (80 x 20 ms = 1.6 s).
@@ -59,8 +65,12 @@ type EndpointOptions struct {
 	LoudRMS float64
 	// BargeFloorRMS floors the barge-in gate when there is no echo.
 	BargeFloorRMS float64
-	// PreRollFrames is the lead-in kept for the recognizer (30 x 20 ms). The
-	// frame that opens the turn is included.
+	// PreRollFrames is the lead-in kept for the recognizer (45 x 20 ms = 900 ms).
+	// It must cover the worst-case decision latency — BargeFrames plus
+	// CandidateDipFrames is 400 ms — with margin, or the turn opens after the
+	// first syllables have already rolled out of the ring. Every audible frame
+	// is kept, not only those that passed the onset or barge-in gate: the frame
+	// that opens a turn is rarely the frame the caller started speaking on.
 	PreRollFrames int
 	// MuteFrames suppresses re-opening right after a turn closed (15 x 20 ms);
 	// it keeps room noise from cancelling the reply that is about to start.
@@ -77,6 +87,7 @@ func DefaultEndpointOptions() EndpointOptions {
 		FrameSamples:          320,
 		OnsetFrames:           3,
 		BargeFrames:           12,
+		CandidateDipFrames:    8,
 		LoudFrames:            4,
 		HangoverFrames:        80,
 		MaxUtteranceFrames:    1500,
@@ -85,7 +96,7 @@ func DefaultEndpointOptions() EndpointOptions {
 		NoiseFloorRMS:         0.003,
 		LoudRMS:               0.18,
 		BargeFloorRMS:         0.03,
-		PreRollFrames:         30,
+		PreRollFrames:         45,
 		MuteFrames:            15,
 		EchoCalibrationFrames: 15,
 	}
@@ -101,6 +112,9 @@ func (o EndpointOptions) withDefaults() EndpointOptions {
 	}
 	if o.BargeFrames <= 0 {
 		o.BargeFrames = d.BargeFrames
+	}
+	if o.CandidateDipFrames <= 0 {
+		o.CandidateDipFrames = d.CandidateDipFrames
 	}
 	if o.LoudFrames <= 0 {
 		o.LoudFrames = d.LoudFrames
@@ -179,6 +193,7 @@ type Endpointer struct {
 	echoRMS    float64
 
 	voiced int
+	dip    int
 	loud   int
 	silent int
 	mute   int
@@ -237,7 +252,7 @@ func (e *Endpointer) SetReplyPending(pending bool) {
 	e.pending = pending
 	// Frames counted under one rule must not carry into the other: five voiced
 	// frames during think time are not three consecutive onset frames.
-	e.voiced, e.loud = 0, 0
+	e.voiced, e.dip, e.loud = 0, 0, 0
 	e.pre = nil
 }
 
@@ -281,7 +296,7 @@ func (e *Endpointer) ClientTurnStarted() {
 	e.opened.Add(1)
 	e.turnOpen = true
 	e.clientTurn = true
-	e.frames, e.silent, e.voiced, e.loud = 0, 0, 0, 0
+	e.frames, e.silent, e.voiced, e.dip, e.loud = 0, 0, 0, 0, 0
 	e.mute = 0
 	e.pre = nil
 }
@@ -337,11 +352,16 @@ func (e *Endpointer) frame(frame []byte, speaking bool) []EndpointEvent {
 		// the caller has not heard.
 		if rms > e.opts.BargeFloorRMS {
 			e.voiced++
-			e.addPre(frame)
+			e.dip = 0
+		} else if e.voiced > 0 && e.dip < e.opts.CandidateDipFrames {
+			e.dip++
 		} else {
-			e.voiced, e.loud = 0, 0
-			e.pre = nil
+			if e.voiced > 0 || e.dip > 0 {
+				e.pre = nil
+			}
+			e.voiced, e.dip, e.loud = 0, 0, 0
 		}
+		e.keepLeadIn(rms, frame)
 		if e.voiced >= e.opts.BargeFrames {
 			return e.open()
 		}
@@ -354,7 +374,7 @@ func (e *Endpointer) frame(frame []byte, speaking bool) []EndpointEvent {
 			// interrupt, but nobody interrupts that early; assume it is echo.
 			e.calibrate--
 			e.echoRMS = math.Max(e.echoRMS*0.8, rms*0.8)
-			e.voiced, e.loud = 0, 0
+			e.voiced, e.dip, e.loud = 0, 0, 0
 			e.pre = nil
 			return nil
 		}
@@ -363,19 +383,33 @@ func (e *Endpointer) frame(frame []byte, speaking bool) []EndpointEvent {
 		// reference tracks peaks and never learns from a candidate frame, so
 		// it cannot chase the caller's voice up.
 		gate := math.Max(e.opts.BargeFloorRMS, e.echoRMS*1.15)
-		if rms > gate {
+		over := rms > gate
+		if over {
 			e.voiced++
+			e.dip = 0
 			if rms > e.opts.LoudRMS {
 				e.loud++
 			} else {
 				e.loud = 0
 			}
-			e.addPre(frame)
 		} else {
-			e.voiced, e.loud = 0, 0
+			if e.voiced > 0 && e.dip < e.opts.CandidateDipFrames {
+				// A dip of one or two syllables' pause is part of the same
+				// candidate; only a longer gap restarts the count.
+				e.dip++
+			} else {
+				if e.voiced > 0 || e.dip > 0 {
+					// The candidate is over; its lead-in is over too. Clearing
+					// on every quiet frame instead threw away the caller's
+					// first syllable: a sentence's own gaps fall under QuietRMS.
+					e.pre = nil
+				}
+				e.voiced, e.dip = 0, 0
+			}
+			e.loud = 0
 			e.echoRMS = math.Max(e.echoRMS*0.9, rms)
-			e.pre = nil
 		}
+		e.keepLeadIn(rms, frame)
 		if e.voiced >= e.opts.BargeFrames || e.loud >= e.opts.LoudFrames {
 			return e.open()
 		}
@@ -387,13 +421,9 @@ func (e *Endpointer) frame(frame []byte, speaking bool) []EndpointEvent {
 		if rms > gate {
 			e.voiced++
 		} else {
-			e.voiced = 0
+			e.voiced, e.dip = 0, 0
 		}
-		if e.voiced > 0 {
-			e.addPre(frame)
-		} else {
-			e.pre = nil
-		}
+		e.keepLeadIn(rms, frame)
 		if e.voiced < e.opts.OnsetFrames {
 			return nil
 		}
@@ -425,7 +455,7 @@ func (e *Endpointer) open() []EndpointEvent {
 	e.opened.Add(1)
 	e.turnOpen = true
 	e.clientTurn = false
-	e.frames, e.silent, e.voiced, e.loud = 0, 0, 0, 0
+	e.frames, e.silent, e.voiced, e.dip, e.loud = 0, 0, 0, 0, 0
 	events := []EndpointEvent{{Kind: EndpointStart}}
 	for _, frame := range e.pre {
 		events = append(events, EndpointEvent{Kind: EndpointAudio, PCM: frame})
@@ -439,9 +469,32 @@ func (e *Endpointer) close() {
 	e.turnOpen = false
 	e.clientTurn = false
 	e.mute = e.opts.MuteFrames
-	e.frames, e.silent, e.voiced, e.loud = 0, 0, 0, 0
+	e.frames, e.silent, e.voiced, e.dip, e.loud = 0, 0, 0, 0, 0
 	e.calibrate = 0
 	e.pre = nil
+}
+
+// keepLeadIn buffers a frame the caller could be speaking in. The bar is the
+// room floor, not the decision gate: the first syllables of a barge-in arrive
+// quieter than the gate — the browser's echo canceller partly removes them,
+// and they compete with the speaker's own sound — so buffering only frames
+// that already passed the gate replays the sentence from its second syllable
+// on. That is the "巴菲特家" in "巴菲特家族是干什么的" going missing.
+//
+// It ends with the candidate, not with the first quiet frame: a sentence's own
+// inter-syllable gaps fall under QuietRMS, and clearing there left only the
+// last 100-200 ms of the utterance for the recognizer.
+//
+// The price is that up to PreRollFrames of the reply's own echo can be
+// replayed with a barge-in. A transcript that starts one syllable early beats
+// one that starts a word late.
+func (e *Endpointer) keepLeadIn(rms float64, frame []byte) {
+	if e.voiced == 0 && e.dip == 0 && rms <= math.Max(e.opts.QuietRMS, e.noiseFloor) {
+		// No candidate and nothing audible: replaying silence buys nothing.
+		e.pre = nil
+		return
+	}
+	e.addPre(frame)
 }
 
 func (e *Endpointer) addPre(frame []byte) {

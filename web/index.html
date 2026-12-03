@@ -627,6 +627,7 @@
   let noiseFloor = 0.004;        // room noise, learned only while idle
   let echoRms = 0;               // our own playback leaking into the mic
   let voicedFrames = 0;
+  let dipFrames = 0;             // pauses tolerated inside the barge-in count
   let loudFrames = 0;
   let silentFrames = 0;
   let muteUntil = 0;             // brief hold-off after a turn closes
@@ -637,6 +638,7 @@
   const WARM_FRAMES = 400;       // 8 s of speech kept while the call connects
   const ONSET_FRAMES = 3;        // 60 ms of speech opens a turn
   const BARGE_FRAMES = 12;       // 240 ms of speech over the echo interrupts
+  const CANDIDATE_DIP_FRAMES = 8; // 160 ms of pause does not restart the count
   const HANGOVER_FRAMES = 80;    // 1.6 s of silence closes the turn
   const QUIET_RMS = 0.008;       // below this a speaking caller has paused
 
@@ -645,7 +647,7 @@
   let frameScratch = [];         // 16 kHz samples not yet a full frame
   let frameBuf = [];             // int16 samples of the current output frame
   let preBuf = [];               // recent speech frames, replayed at turn open
-  const PRE_FRAMES = 30;         // 600 ms of lead-in kept for the recognizer
+  const PRE_FRAMES = 45;         // 900 ms of lead-in kept for the recognizer
 
   function downsampleTo16k(samples, rate) {
     for (let i = 0; i < samples.length; i++) pending.push(samples[i]);
@@ -699,7 +701,7 @@
   function openTurn(reason) {
     if (turnOpen) return;
     turnOpen = true;
-    voicedFrames = 0; silentFrames = 0; loudFrames = 0;
+    voicedFrames = 0; dipFrames = 0; silentFrames = 0; loudFrames = 0;
     bubbles.user = null;           // a new utterance gets its own bubble
     // A new utterance always starts a fresh reply bubble, including one that
     // cut the previous answer short.
@@ -713,9 +715,10 @@
     // milliseconds to be sure it is the caller and not the speaker, and
     // dropping that lead-in is what makes an interrupting sentence arrive
     // truncated or not at all.
+    const leadCount = preBuf.length;
     for (const f of preBuf) streamFrame(f);
     preBuf = [];
-    dbg('turn open (' + reason + ')');
+    dbg('turn open (' + reason + ') lead ' + leadCount);
   }
   function closeTurn() {
     if (!turnOpen) return;
@@ -748,6 +751,7 @@
       if (performance.now() - playbackStartedAt < 300) {
         echoRms = Math.max(echoRms * 0.8, rms * 0.8);
         voicedFrames = 0;
+        dipFrames = 0;
         loudFrames = 0;
         preBuf = [];
         return;
@@ -759,20 +763,40 @@
       const bargeGate = Math.max(0.03, echoRms * 1.15);
       if (rms > bargeGate) {
         voicedFrames++;
+        dipFrames = 0;
         loudFrames = rms > 0.18 ? loudFrames + 1 : 0;
-        preBuf.push(samples16k);
-        if (preBuf.length > PRE_FRAMES) preBuf.shift();
+      } else if (voicedFrames > 0 && dipFrames < CANDIDATE_DIP_FRAMES) {
+        // Speech has dips between syllables that fall under the gate for 40-160
+        // ms. Demanding 12 *consecutive* frames only succeeds at the first
+        // stretch of connected speech — often a second in — and by then the
+        // 600 ms pre-roll has rolled past the caller's first word. A short dip
+        // is a pause, not the end of the candidate.
+        dipFrames++;
+        loudFrames = 0;
       } else {
         voicedFrames = 0;
+        dipFrames = 0;
         loudFrames = 0;
         echoRms = Math.max(echoRms * 0.9, rms);
+        // The candidate is over, so its lead-in is over too. Clearing the
+        // pre-roll on every quiet frame instead threw the caller's first
+        // syllable away: a sentence's own gaps fall under QUIET_RMS.
         preBuf = [];
       }
-      if (debug && performance.now() - lastMeter > 500) {
+      // Keep every audible frame as lead-in, not only the ones that already
+      // passed the gate: an interrupting caller starts quieter than the gate
+      // (the echo canceller eats part of the onset, and it competes with the
+      // speaker), so buffering from the gate onward replays the sentence from
+      // its second syllable — the "巴菲特家" in "巴菲特家族是干什么的".
+      if (rms > QUIET_RMS || voicedFrames > 0) {
+        preBuf.push(samples16k);
+        if (preBuf.length > PRE_FRAMES) preBuf.shift();
+      }
+      if (debug && performance.now() - lastMeter > 200) {
         lastMeter = performance.now();
         dbg('mic ' + rms.toFixed(3) + ' echo ' + echoRms.toFixed(3) +
             ' gate ' + bargeGate.toFixed(3) + ' cand ' + voicedFrames +
-            ' under ' + underruns);
+            ' dip ' + dipFrames + ' pre ' + preBuf.length + ' under ' + underruns);
       }
       if (voicedFrames >= BARGE_FRAMES || loudFrames >= 4) openTurn('barge-in');
       return;
@@ -781,7 +805,8 @@
       if (!assistantAudible && performance.now() < muteUntil) { preBuf = []; return; }
       const onsetGate = Math.max(0.014, Math.max(noiseFloor, 0.003) * 4);
       voicedFrames = rms > onsetGate ? voicedFrames + 1 : 0;
-      if (voicedFrames > 0) {
+      // Same rule as the barge-in path: anything audible is lead-in.
+      if (rms > QUIET_RMS) {
         preBuf.push(samples16k);
         if (preBuf.length > PRE_FRAMES) preBuf.shift();
       } else {
@@ -835,7 +860,7 @@
     if (processor) { processor.disconnect(); processor.onaudioprocess = null; processor = null; }
     if (micStream) { micStream.getTracks().forEach(t => t.stop()); micStream = null; }
     pending = []; frameScratch = []; frameBuf = []; preBuf = [];
-    voicedFrames = 0; silentFrames = 0;
+    voicedFrames = 0; dipFrames = 0; silentFrames = 0;
   }
   function releaseAudio() {
     stopPlayback();

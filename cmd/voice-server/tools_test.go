@@ -57,6 +57,45 @@ func TestWebSearchParsesBingRSS(t *testing.T) {
 		"entities are decoded before the model sees the snippet")
 }
 
+// TestWebSearchSurvivesAProxyBlip: the shared proxy sometimes answers 502 and
+// routes the same host fine a moment later; one blip must not make the
+// assistant say it cannot look anything up.
+func TestWebSearchSurvivesAProxyBlip(t *testing.T) {
+	var calls int
+	bing := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls++
+		if calls <= 2 {
+			http.Error(w, "bad gateway", http.StatusBadGateway)
+			return
+		}
+		w.Header().Set("Content-Type", "text/xml")
+		_, _ = w.Write([]byte(`<rss version="2.0"><channel><item><title>杭州</title><link>https://example.com</link><description>ok</description></item></channel></rss>`))
+	}))
+	t.Cleanup(bing.Close)
+
+	rec := httptest.NewRecorder()
+	webSearch(bing.Client(), bing.URL).ServeHTTP(rec,
+		httptest.NewRequest(http.MethodGet, "/tools/web_search?q=%E6%9D%AD%E5%B7%9E", nil))
+
+	require.Equal(t, http.StatusOK, rec.Code)
+	require.Equal(t, 3, calls)
+	require.Contains(t, rec.Body.String(), `"title":"杭州"`)
+}
+
+func TestWebSearchGivesUpAfterThreeFailures(t *testing.T) {
+	bing := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, "bad gateway", http.StatusBadGateway)
+	}))
+	t.Cleanup(bing.Close)
+
+	rec := httptest.NewRecorder()
+	webSearch(bing.Client(), bing.URL).ServeHTTP(rec,
+		httptest.NewRequest(http.MethodGet, "/tools/web_search?q=x", nil))
+
+	require.Equal(t, http.StatusBadGateway, rec.Code)
+	require.Contains(t, rec.Body.String(), "502")
+}
+
 func TestWebSearchRequiresAQuery(t *testing.T) {
 	rec := httptest.NewRecorder()
 	req := httptest.NewRequest(http.MethodGet, "/tools/web_search", nil)

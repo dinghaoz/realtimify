@@ -76,7 +76,7 @@ func webSearch(client *http.Client, bingURL string) http.HandlerFunc {
 			return
 		}
 		req.Header.Set("User-Agent", toolUserAgent)
-		resp, err := client.Do(req)
+		resp, err := doWithRetry(client, req)
 		if err != nil {
 			writeError(w, http.StatusBadGateway, "search failed: "+err.Error())
 			return
@@ -134,7 +134,7 @@ func fetchURL(client *http.Client) http.HandlerFunc {
 		}
 		req.Header.Set("User-Agent", toolUserAgent)
 		req.Header.Set("Accept", "text/html,text/plain;q=0.9,*/*;q=0.1")
-		resp, err := client.Do(req)
+		resp, err := doWithRetry(client, req)
 		if err != nil {
 			writeError(w, http.StatusBadGateway, "fetch failed: "+err.Error())
 			return
@@ -168,6 +168,35 @@ func fetchURL(client *http.Client) http.HandlerFunc {
 			"text":  clipRunes(text, maxTextRunes),
 		})
 	}
+}
+
+// doWithRetry retries a GET up to three times. The demo box reaches the web
+// through a shared proxy that sometimes answers 502 for a host it routes fine
+// a moment later; without this, one blip makes the assistant tell the caller it
+// could not look anything up.
+func doWithRetry(client *http.Client, req *http.Request) (*http.Response, error) {
+	var lastErr error
+	for attempt := 0; attempt < 3; attempt++ {
+		if attempt > 0 {
+			select {
+			case <-req.Context().Done():
+				return nil, req.Context().Err()
+			case <-time.After(250 * time.Millisecond):
+			}
+		}
+		resp, err := client.Do(req)
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		if resp.StatusCode >= http.StatusInternalServerError {
+			lastErr = fmt.Errorf("upstream returned %s", resp.Status)
+			_ = resp.Body.Close()
+			continue
+		}
+		return resp, nil
+	}
+	return nil, lastErr
 }
 
 // newToolClient builds the HTTP client both tools share. Redirects are also

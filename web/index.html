@@ -513,7 +513,6 @@
   async function handleToolCall(tc) {
     const calls = tc.functionCalls || [];
     if (!calls.length) return;
-    addMessage('sys', '🔧 ' + calls.map(c => c.name + '()').join(' · '));
     const responses = [];
     for (const call of calls) {
       let response;
@@ -522,6 +521,10 @@
       dbg('tool ' + call.name + ' -> ' + JSON.stringify(response).slice(0, 200));
       responses.push({ id: call.id, name: call.name, response });
     }
+    // Failures are shown, not just handed to the model: otherwise a dead tool
+    // only surfaces as the assistant apologising for no visible reason.
+    addMessage('sys', '🔧 ' + calls.map((c, i) =>
+      c.name + '()' + (responses[i].response.error ? ' 失败' : '')).join(' · '));
     // One toolResponse frame carries every response in the batch; Gemini
     // rejects a split answer.
     send({ toolResponse: { functionResponses: responses } });

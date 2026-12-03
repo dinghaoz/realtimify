@@ -178,6 +178,24 @@ type session struct {
 	// them: a newer utterance, a barge-in, a text turn. A commit that was
 	// overtaken reports its transcript but does not start a reply.
 	commitSeq uint64
+	// heldTranscript is a recognized caller turn whose reply lost the race to a
+	// newer utterance that opened before its final came back. A turn that opens
+	// on room noise is the usual case: the noise commits empty, and the answer
+	// the caller asked for must still be spoken instead of silently dropped.
+	heldTranscript string
+	heldSeq        uint64
+	heldAt         time.Time
+	// spokenSeq is the commit sequence of the newest caller turn that actually
+	// started a reply. A held transcript older than it was overtaken by a real
+	// utterance, not by noise, and is dropped.
+	spokenSeq uint64
+	// finalizing counts commits whose recognizer final has not returned yet. A
+	// held answer waits for them: a newer commit that produces text must win.
+	finalizing int
+	// callerSpeaking is set between the client's activityStart and activityEnd
+	// (or the server VAD's open and close). A held answer must not talk over the
+	// caller's next sentence.
+	callerSpeaking bool
 	// partials records that the engine streams recognition while the caller is
 	// still speaking, so a barge-in can be confirmed by a word instead of by
 	// energy alone.
@@ -200,6 +218,13 @@ type session struct {
 type activeTurn struct {
 	id     uint64
 	cancel context.CancelFunc
+	// text is the caller transcript this turn answers (empty for a turn that
+	// only submits tool results or closes the client's state). Kept so a reply
+	// interrupted before any audio was heard can be re-spoken.
+	text string
+	// seq is the commit sequence the turn answers; 0 for a turn not triggered
+	// by a caller commit.
+	seq uint64
 	// audio records that the assistant's reply has actually started playing
 	// out. Before that the caller may talk without it being a barge-in.
 	audio bool
@@ -330,6 +355,9 @@ func (s *session) handleRealtimeInput(in *RealtimeInput) bool {
 	}
 
 	if in.ActivityStart != nil {
+		s.mu.Lock()
+		s.callerSpeaking = true
+		s.mu.Unlock()
 		s.interrupt()
 		if s.ep != nil {
 			s.ep.ClientTurnStarted()
@@ -360,6 +388,9 @@ func (s *session) handleRealtimeInput(in *RealtimeInput) bool {
 	}
 
 	if in.ActivityEnd != nil || in.AudioStreamEnd {
+		s.mu.Lock()
+		s.callerSpeaking = false
+		s.mu.Unlock()
 		if s.ep != nil && !s.ep.ClientTurnEnded() {
 			// The VAD already ended this utterance (the client is streaming
 			// without markers and its end arrived late). Committing nothing
@@ -384,6 +415,9 @@ func (s *session) pushAudio(engine Engine, pcm []byte) {
 	for _, ev := range s.ep.Push(pcm, speaking) {
 		switch ev.Kind {
 		case EndpointStart:
+			s.mu.Lock()
+			s.callerSpeaking = true
+			s.mu.Unlock()
 			// Speech over the assistant is a barge-in: stop the reply before
 			// its audio can catch up with the caller. Energy alone cannot
 			// tell a cough from a caller, so when recognition streams
@@ -395,7 +429,7 @@ func (s *session) pushAudio(engine Engine, pcm []byte) {
 		case EndpointAudio:
 			s.forwardAudio(engine, ev.PCM)
 		case EndpointEnd:
-			s.commitUserTurn()
+			s.commitUserTurn() // also clears callerSpeaking
 		}
 	}
 	// The recognizer may have decided this utterance is over before the energy
@@ -494,6 +528,11 @@ func (s *session) markReplyAudio(id uint64) {
 // caller already heard, so a stalled vendor cannot hold the conversation.
 const userTurnFinalizeTimeout = 2 * time.Second
 
+// heldTranscriptTTL bounds how long a recognized turn waits for the utterance
+// that overtook it to commit. Past it the caller has long moved on, and a late
+// answer confuses more than the silence it replaces.
+const heldTranscriptTTL = 10 * time.Second
+
 // commitUserTurn finalizes the current utterance off the reader goroutine. A
 // slow recognizer must not hold the microphone stream: the caller has to be
 // able to barge in and start the next utterance while the final line is still
@@ -509,6 +548,9 @@ func (s *session) commitUserTurn() {
 	s.bargePending = false
 	s.commitSeq++
 	seq := s.commitSeq
+	// The utterance is over on the reader goroutine; a commit runs off it.
+	s.callerSpeaking = false
+	s.finalizing++
 	s.mu.Unlock()
 	go s.finishUserTurn(engine, seq, candidate)
 }
@@ -522,6 +564,9 @@ func (s *session) finishUserTurn(engine Engine, seq uint64, candidate bool) {
 		s.log.Warn("commit user turn", "err", err, "ms", time.Since(started).Milliseconds())
 	}
 	text = strings.TrimSpace(text)
+	s.mu.Lock()
+	s.finalizing--
+	s.mu.Unlock()
 	if text == "" {
 		if candidate {
 			// The VAD opened this over the reply, but recognition heard nothing:
@@ -536,20 +581,73 @@ func (s *session) finishUserTurn(engine Engine, seq uint64, candidate bool) {
 		// finish; closing it here keeps it from sitting in "thinking" forever.
 		// It goes through the turn machinery so a caller who has already started
 		// the next utterance does not receive a stray turnComplete.
-		s.startTurnIfCurrent(seq, func(ctx context.Context, sink Sink) error {
+		//
+		// Before answering the empty turn, speak the reply this utterance
+		// overtook: an empty final is exactly the proof that the newer turn held
+		// no caller, so the dropped answer was the one the caller was waiting for.
+		if s.answerHeldTurnIfIdle(engine) {
+			return
+		}
+		s.startTurnIfCurrent(seq, "", func(ctx context.Context, sink Sink) error {
 			return sink.TurnComplete(ctx)
 		})
 		return
 	}
 	s.log.Info("user turn", "text", text, "chars", utf8.RuneCountInString(text),
 		"ms", time.Since(started).Milliseconds())
-	if !s.startTurnIfCurrent(seq, func(ctx context.Context, sink Sink) error {
+	if !s.startTurnIfCurrent(seq, text, func(ctx context.Context, sink Sink) error {
 		return engine.Respond(ctx, text, sink)
 	}) {
-		// The caller spoke again while this turn was finalizing. The transcript
-		// was delivered; the reply would answer an utterance already superseded.
-		s.log.Info("user turn superseded", "text", text)
+		// The caller spoke again while this turn was finalizing. Whether the
+		// reply is still owed depends on whether that newer utterance turns out
+		// to hold speech, so it is held rather than dropped.
+		s.holdSupersededTurn(engine, text, seq)
 	}
+}
+
+// holdSupersededTurn keeps a recognized turn whose reply lost the race to a
+// newer utterance. A newer turn that already started a reply, or one that is
+// still finalizing, dominates it; the held text is spoken only if the turns
+// that overtook it commit empty (the caller's "utterance" was room noise).
+func (s *session) holdSupersededTurn(engine Engine, text string, seq uint64) {
+	s.mu.Lock()
+	drop := s.spokenSeq > seq
+	if !drop {
+		s.heldTranscript = text
+		s.heldSeq = seq
+		s.heldAt = time.Now()
+	}
+	s.mu.Unlock()
+	s.log.Info("user turn superseded", "text", text, "held", !drop)
+	if drop {
+		return
+	}
+	s.answerHeldTurnIfIdle(engine)
+}
+
+// answerHeldTurnIfIdle speaks a held transcript when nothing else owns the
+// conversation: no commit is finalizing, no reply is live, and the caller is
+// not mid-sentence. It reports whether it started that reply.
+func (s *session) answerHeldTurnIfIdle(engine Engine) bool {
+	s.mu.Lock()
+	if s.heldTranscript == "" || s.finalizing > 0 || s.turn != nil || s.callerSpeaking {
+		s.mu.Unlock()
+		return false
+	}
+	text := s.heldTranscript
+	held := time.Since(s.heldAt)
+	s.heldTranscript = ""
+	s.heldSeq = 0
+	s.mu.Unlock()
+	if held > heldTranscriptTTL {
+		s.log.Info("held turn dropped", "text", text, "ms", held.Milliseconds())
+		return false
+	}
+	s.log.Info("answering held turn", "text", text, "ms", held.Milliseconds())
+	s.startTurnAt(0, text, func(ctx context.Context, sink Sink) error {
+		return engine.Respond(ctx, text, sink)
+	})
+	return true
 }
 
 func (s *session) handleClientContent(cc *ClientContent) bool {
@@ -565,7 +663,7 @@ func (s *session) handleClientContent(cc *ClientContent) bool {
 		return true
 	}
 	if cc.TurnComplete {
-		s.startTurn(func(ctx context.Context, sink Sink) error {
+		s.startTurnAt(0, text, func(ctx context.Context, sink Sink) error {
 			return engine.Respond(ctx, text, sink)
 		})
 	}
@@ -655,18 +753,23 @@ const turnSettleTimeout = 2 * time.Second
 // another is still speaking is a barge-in: the old turn is cancelled and the
 // client is told to stop playback.
 func (s *session) startTurn(run func(context.Context, Sink) error) {
-	s.startTurnAt(0, run)
+	s.startTurnAt(0, "", run)
 }
 
 // startTurnIfCurrent starts a turn only if nothing superseded seq since the
 // utterance was committed: a newer utterance, a barge-in or a text turn wins,
 // and the overtaken commit reports its transcript without answering.
-func (s *session) startTurnIfCurrent(seq uint64, run func(context.Context, Sink) error) bool {
-	return s.startTurnAt(seq, run)
+//
+// answerText marks a turn that answers the caller; empty means it only closes
+// the client's state or submits tool results. A turn that answers takes
+// ownership of the conversation: a held transcript is dropped, because the
+// caller's newer words are the ones to answer.
+func (s *session) startTurnIfCurrent(seq uint64, answerText string, run func(context.Context, Sink) error) bool {
+	return s.startTurnAt(seq, answerText, run)
 }
 
 // startTurnAt installs and launches a turn. seq 0 means unconditional.
-func (s *session) startTurnAt(seq uint64, run func(context.Context, Sink) error) bool {
+func (s *session) startTurnAt(seq uint64, answerText string, run func(context.Context, Sink) error) bool {
 	ctx, cancel := context.WithCancel(s.ctx)
 
 	s.mu.Lock()
@@ -675,12 +778,19 @@ func (s *session) startTurnAt(seq uint64, run func(context.Context, Sink) error)
 		cancel()
 		return false
 	}
+	if answerText != "" {
+		s.heldTranscript = ""
+		s.heldSeq = 0
+		if seq != 0 {
+			s.spokenSeq = seq
+		}
+	}
 	old := s.turn
 	s.turn = nil
 	previous := s.lastDone
 	s.turnID++
 	id := s.turnID
-	turn := &activeTurn{id: id, cancel: cancel, done: make(chan struct{})}
+	turn := &activeTurn{id: id, cancel: cancel, text: answerText, seq: seq, done: make(chan struct{})}
 	s.turn = turn
 	s.lastDone = turn.done
 	// A turn supersedes any finalization still in flight.
@@ -728,6 +838,12 @@ func (s *session) startTurnAt(seq uint64, run func(context.Context, Sink) error)
 			}
 		}
 		s.clearTurn(id)
+		// A held answer may have been waiting for this turn to clear (for
+		// example the empty turn that closed the client's state after a noise
+		// utterance). Nothing else wakes it up.
+		if e := s.engineOrNil(); e != nil {
+			s.answerHeldTurnIfIdle(e)
+		}
 	}()
 	return true
 }
@@ -743,6 +859,16 @@ func (s *session) interrupt() {
 	// still waiting for recognition is moot once the reply is gone.
 	s.commitSeq++
 	s.bargePending = false
+	// A reply the caller never heard must not be lost to a sound that is not
+	// speech. Hold its question: if the utterance that interrupted it commits
+	// empty, the held answer is spoken; if it holds real words, that turn takes
+	// over and the held one is dropped.
+	if turn != nil && !turn.audio && turn.text != "" &&
+		(s.heldTranscript == "" || s.heldSeq < turn.seq) {
+		s.heldTranscript = turn.text
+		s.heldSeq = turn.seq
+		s.heldAt = time.Now()
+	}
 	s.mu.Unlock()
 	if turn == nil {
 		return

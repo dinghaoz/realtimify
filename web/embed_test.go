@@ -46,6 +46,7 @@ func TestPageVADMatchesTheServerEndpointer(t *testing.T) {
 		{"HANGOVER_FRAMES", strconv.Itoa(opts.HangoverFrames)},
 		{"PRE_FRAMES", strconv.Itoa(opts.PreRollFrames)},
 		{"QUIET_RMS", strconv.FormatFloat(opts.QuietRMS, 'f', -1, 64)},
+		{"BARGE_FLOOR_RMS", strconv.FormatFloat(opts.BargeFloorRMS, 'f', -1, 64)},
 	}
 	for _, c := range cases {
 		m := regexp.MustCompile(`const ` + c.name + ` = ([0-9.]+)`).FindStringSubmatch(body)

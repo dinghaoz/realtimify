@@ -574,6 +574,7 @@
           }
           if (sc.outputTranscription && sc.outputTranscription.text) appendTranscript('assistant', sc.outputTranscription.text);
           if (sc.modelTurn && sc.modelTurn.parts) {
+            replyPending = false;
             setStatus('对方说话中', 'busy');
             for (const part of sc.modelTurn.parts) {
               if (part.inlineData && part.inlineData.data) playPcm(part.inlineData.data);
@@ -581,12 +582,14 @@
             }
           }
           if (sc.interrupted) {
+            replyPending = false;
             stopPlayback();
             endTranscript('assistant');
             setStatus('正在听…', 'live');
             dbg('interrupted (server)');
           }
           if (sc.turnComplete) {
+            replyPending = false;
             endTranscript('assistant');
             clearTimeout(waitTimer);
             if (inCall) setStatus('正在听…', 'live');
@@ -624,6 +627,7 @@
   // reply short by itself.
   let inCtx = null, micStream = null, processor = null;
   let turnOpen = false;          // activityStart sent, activityEnd not yet
+  let replyPending = false;      // activityEnd sent, the answer has not started
   let noiseFloor = 0.004;        // room noise, learned only while idle
   let echoRms = 0;               // our own playback leaking into the mic
   let voicedFrames = 0;
@@ -641,6 +645,7 @@
   const CANDIDATE_DIP_FRAMES = 8; // 160 ms of pause does not restart the count
   const HANGOVER_FRAMES = 80;    // 1.6 s of silence closes the turn
   const QUIET_RMS = 0.008;       // below this a speaking caller has paused
+  const BARGE_FLOOR_RMS = 0.03;  // sustained-speech gate while an answer is due
 
   let warm = [];                 // frames captured while the call is connecting
   let pending = [];              // float samples awaiting downsample
@@ -701,6 +706,7 @@
   function openTurn(reason) {
     if (turnOpen) return;
     turnOpen = true;
+    replyPending = false;
     voicedFrames = 0; dipFrames = 0; silentFrames = 0; loudFrames = 0;
     bubbles.user = null;           // a new utterance gets its own bubble
     // A new utterance always starts a fresh reply bubble, including one that
@@ -726,6 +732,7 @@
     frameBuf = [];
     setStatus('思考中…', 'busy');
     armWait();
+    replyPending = true;
     send({ realtimeInput: { activityEnd: {} } });
     // Do not let room noise immediately reopen a turn and cancel the reply
     // that is about to start; a real barge-in still waits for the assistant.
@@ -760,7 +767,7 @@
       // than the speaker's own sound for 240 ms, or unmistakably loud. The
       // echo reference tracks peaks, and is never updated from a candidate
       // frame (that would let the gate chase the caller's voice).
-      const bargeGate = Math.max(0.03, echoRms * 1.15);
+      const bargeGate = Math.max(BARGE_FLOOR_RMS, echoRms * 1.15);
       if (rms > bargeGate) {
         voicedFrames++;
         dipFrames = 0;
@@ -803,6 +810,30 @@
     }
     if (!turnOpen) {
       if (!assistantAudible && performance.now() < muteUntil) { preBuf = []; return; }
+      if (!assistantAudible && replyPending) {
+        // The caller's utterance ended and the answer has not started yet (the
+        // LLM's think time). Nothing of ours is audible, so any sound here is
+        // the room: only sustained speech opens a turn, exactly as a barge-in
+        // over a playing reply needs. A cough must not cancel an answer the
+        // caller has never heard—that interruption used to swallow the reply
+        // entirely and leave the page listening forever.
+        if (rms > BARGE_FLOOR_RMS) {
+          voicedFrames++;
+          dipFrames = 0;
+        } else if (voicedFrames > 0 && dipFrames < CANDIDATE_DIP_FRAMES) {
+          dipFrames++;
+        } else {
+          if (voicedFrames > 0 || dipFrames > 0) preBuf = [];
+          voicedFrames = 0;
+          dipFrames = 0;
+        }
+        if (rms > QUIET_RMS || voicedFrames > 0) {
+          preBuf.push(samples16k);
+          if (preBuf.length > PRE_FRAMES) preBuf.shift();
+        }
+        if (voicedFrames >= BARGE_FRAMES) openTurn('speech while reply pending');
+        return;
+      }
       const onsetGate = Math.max(0.014, Math.max(noiseFloor, 0.003) * 4);
       voicedFrames = rms > onsetGate ? voicedFrames + 1 : 0;
       // Same rule as the barge-in path: anything audible is lead-in.

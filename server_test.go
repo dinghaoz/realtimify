@@ -746,6 +746,200 @@ func (e *slowCommitEngine) Respond(ctx context.Context, text string, sink Sink) 
 	return sink.TurnComplete(ctx)
 }
 
+// scriptedCommitEngine scripts one transcript per commit and gates each final
+// on its own channel, so a test can reproduce overlapping commits: a real
+// utterance still finalizing while the page has already opened another turn on
+// room noise.
+type scriptedCommitEngine struct {
+	mu      sync.Mutex
+	lines   []string
+	gates   []chan struct{}
+	next    int
+	entered chan int
+	replies chan string
+	// respondGate, when set, holds every reply before its first audio frame:
+	// the LLM's think time, when the caller has heard nothing yet.
+	respondGate chan struct{}
+}
+
+func newScriptedCommitEngine(lines ...string) *scriptedCommitEngine {
+	e := &scriptedCommitEngine{
+		lines:   lines,
+		gates:   make([]chan struct{}, len(lines)),
+		entered: make(chan int, len(lines)),
+		replies: make(chan string, len(lines)+1),
+	}
+	for i := range e.gates {
+		e.gates[i] = make(chan struct{})
+	}
+	return e
+}
+
+func (e *scriptedCommitEngine) CommitUserTurn(ctx context.Context, sink Sink) (string, error) {
+	e.mu.Lock()
+	i := e.next
+	e.next++
+	text := e.lines[i]
+	gate := e.gates[i]
+	e.mu.Unlock()
+
+	e.entered <- i
+	select {
+	case <-gate:
+	case <-ctx.Done():
+		return "", ctx.Err()
+	}
+	if text != "" {
+		if err := sink.UserTranscription(ctx, text, true); err != nil {
+			return "", err
+		}
+	}
+	return text, nil
+}
+
+// release lets commit i's recognizer final return.
+func (e *scriptedCommitEngine) release(i int) { close(e.gates[i]) }
+
+func (e *scriptedCommitEngine) PushAudio(context.Context, []byte, Sink) error { return nil }
+func (e *scriptedCommitEngine) Respond(ctx context.Context, text string, sink Sink) error {
+	e.replies <- text
+	if e.respondGate != nil {
+		select {
+		case <-e.respondGate:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	if err := sink.AssistantTranscription(ctx, "回答:"+text); err != nil {
+		return err
+	}
+	if err := sink.Audio(ctx, make([]byte, 480)); err != nil {
+		return err
+	}
+	return sink.TurnComplete(ctx)
+}
+func (e *scriptedCommitEngine) SubmitToolResults(context.Context, []FunctionResponse, Sink) error {
+	return nil
+}
+func (e *scriptedCommitEngine) UpdateTools(context.Context, []Tool) error { return nil }
+func (e *scriptedCommitEngine) Close() error                              { return nil }
+
+func newScriptedServer(t *testing.T, engine Engine) *httptest.Server {
+	t.Helper()
+	srv := &Server{
+		Logger:          slog.New(slog.NewTextHandler(io.Discard, nil)),
+		DisableEndpoint: true,
+		Engine:          func(context.Context, *Setup) (Engine, error) { return engine, nil },
+	}
+	ts := httptest.NewServer(srv)
+	t.Cleanup(ts.Close)
+	return ts
+}
+
+// speakOneUtterance brackets one caller turn the way the demo page does.
+func speakOneUtterance(t *testing.T, c *websocket.Conn) {
+	t.Helper()
+	require.NoError(t, c.WriteJSON(ClientEvent{RealtimeInput: &RealtimeInput{ActivityStart: &struct{}{}}}))
+	sendPCM(t, c, make([]byte, 320))
+	require.NoError(t, c.WriteJSON(ClientEvent{RealtimeInput: &RealtimeInput{ActivityEnd: &struct{}{}}}))
+}
+
+// TestServerAnswersATurnOvertakenByNoise reproduces the session where the
+// caller asked "那他们退出了吗？" and the page immediately opened another turn on
+// room noise: the noise turn recognized nothing, and the question went
+// unanswered. An empty final is the proof that no caller turn existed, so the
+// held answer has to be spoken.
+func TestServerAnswersATurnOvertakenByNoise(t *testing.T) {
+	engine := newScriptedCommitEngine("那他们退出了吗？", "")
+	ts := newScriptedServer(t, engine)
+	c := dial(t, ts, "", nil)
+	setupSession(t, c)
+
+	speakOneUtterance(t, c)
+	require.Equal(t, 0, <-engine.entered, "the question starts finalizing")
+	speakOneUtterance(t, c)
+	require.Equal(t, 1, <-engine.entered, "the noise turn starts finalizing")
+
+	// The noise turn commits empty while the real final is still in flight.
+	engine.release(1)
+	engine.release(0)
+
+	require.NoError(t, c.SetReadDeadline(time.Now().Add(3*time.Second)))
+	for {
+		var ev ServerEvent
+		require.NoError(t, c.ReadJSON(&ev), "the held answer never arrived")
+		if sc := ev.ServerContent; sc != nil && sc.OutputTranscription != nil &&
+			sc.OutputTranscription.Text == "回答:那他们退出了吗？" {
+			return
+		}
+	}
+}
+
+// TestServerAnswersATurnCancelledBeforeItsAudio: the reply is still being
+// generated—the caller has heard nothing—when the page opens another turn on
+// room noise, and that activityStart interrupts it. The noise recognizes
+// nothing, so the question must be answered anyway.
+func TestServerAnswersATurnCancelledBeforeItsAudio(t *testing.T) {
+	engine := newScriptedCommitEngine("北京有什么旅游景点？", "")
+	engine.respondGate = make(chan struct{})
+	ts := newScriptedServer(t, engine)
+	c := dial(t, ts, "", nil)
+	setupSession(t, c)
+
+	speakOneUtterance(t, c)
+	require.Equal(t, 0, <-engine.entered)
+	engine.release(0)
+	require.Equal(t, "北京有什么旅游景点？", <-engine.replies,
+		"the reply starts before the noise turn opens")
+
+	speakOneUtterance(t, c)
+	require.Equal(t, 1, <-engine.entered)
+	engine.release(1)
+	close(engine.respondGate)
+
+	require.NoError(t, c.SetReadDeadline(time.Now().Add(3*time.Second)))
+	for {
+		var ev ServerEvent
+		require.NoError(t, c.ReadJSON(&ev), "the interrupted question was never answered")
+		if sc := ev.ServerContent; sc != nil && sc.OutputTranscription != nil &&
+			sc.OutputTranscription.Text == "回答:北京有什么旅游景点？" {
+			return
+		}
+	}
+}
+
+// TestServerDropsAHeldTurnWhenTheNextOneSpeaks: if the utterance that overtook
+// a commit really does hold speech, the held one is stale and must stay
+// unspoken — only the caller's latest words are answered.
+func TestServerDropsAHeldTurnWhenTheNextOneSpeaks(t *testing.T) {
+	engine := newScriptedCommitEngine("第一个问题", "第二个问题")
+	ts := newScriptedServer(t, engine)
+	c := dial(t, ts, "", nil)
+	setupSession(t, c)
+
+	speakOneUtterance(t, c)
+	require.Equal(t, 0, <-engine.entered)
+	speakOneUtterance(t, c)
+	require.Equal(t, 1, <-engine.entered)
+
+	engine.release(1)
+	require.Equal(t, "第二个问题", <-engine.replies, "the newer utterance answers")
+	engine.release(0)
+
+	// Nothing that answers the overtaken question may follow.
+	require.NoError(t, c.SetReadDeadline(time.Now().Add(500*time.Millisecond)))
+	for {
+		var ev ServerEvent
+		if err := c.ReadJSON(&ev); err != nil {
+			return
+		}
+		if sc := ev.ServerContent; sc != nil && sc.OutputTranscription != nil {
+			require.NotEqual(t, "回答:第一个问题", sc.OutputTranscription.Text,
+				"a question overtaken by a real utterance must not be answered")
+		}
+	}
+}
+
 func (e *slowCommitEngine) SubmitToolResults(context.Context, []FunctionResponse, Sink) error {
 	return nil
 }

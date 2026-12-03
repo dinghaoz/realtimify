@@ -286,6 +286,18 @@ its 800 ms window on its own.
 BYTEPLUS_API_KEY=... go test -tags livee2e -run LiveBytePlusEnds -v -timeout 2m
 ```
 
+The page has its own voice activity rules (JavaScript, `web/index.html`), so the
+Go tests cannot see it. `web/e2e/barge_check.py` drives the real page in
+Chromium with a fake microphone: the assistant is answering when the caller
+talks over it, and the transcript must contain the interrupting sentence from
+its first syllable — the regression that turned "巴菲特家族是干什么的？" into
+"干什么的？". It needs a running server with real credentials, plus
+`pip install playwright && playwright install chromium`.
+
+```bash
+python3 web/e2e/barge_check.py --url http://127.0.0.1:8090
+```
+
 The 豆包 (Volcengine) stack and any OpenAI-compatible model have their own
 probes (`volc_live_test.go`, tag `livee2e`): a barge-in must not poison the warm
 TTS connection for the next clause, a synthesized line read back through the

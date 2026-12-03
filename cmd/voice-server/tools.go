@@ -17,6 +17,7 @@ import (
 	"net/http"
 	"net/url"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 
@@ -57,10 +58,19 @@ type searchResult struct {
 	Snippet string `json:"snippet"`
 }
 
-// webSearch asks Bing's RSS feed for a query. A search API with its own key
-// would be sturdier, but this deployment has none and the RSS endpoint is the
-// one the studio's network can actually reach.
-func webSearch(client *http.Client, bingURL string) http.HandlerFunc {
+// searchBackend is where a query goes. Brave needs a key but answers with much
+// better Chinese results; Bing's RSS feed needs none and is the fallback, so a
+// Brave hiccup (or its free tier's 429) still finds something.
+type searchBackend struct {
+	Client   *http.Client
+	BraveKey string
+	BraveURL string
+	BingURL  string
+}
+
+const braveCount = 5
+
+func webSearch(b searchBackend) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		q := strings.TrimSpace(r.URL.Query().Get("q"))
 		if q == "" {
@@ -69,9 +79,27 @@ func webSearch(client *http.Client, bingURL string) http.HandlerFunc {
 		}
 		q = clipRunes(q, 200)
 
-		target := bingURL + "?q=" + url.QueryEscape(q) + "&format=rss"
-		feed, err := fetchSearchFeed(r.Context(), client, target)
+		var braveErr error
+		if b.BraveKey != "" {
+			results, err := braveSearch(r.Context(), b.Client, b.BraveURL, b.BraveKey, q)
+			if err == nil && len(results) > 0 {
+				writeJSON(w, map[string]any{"results": results})
+				return
+			}
+			braveErr = err
+			if braveErr == nil {
+				braveErr = errors.New("brave returned no results")
+			}
+		}
+
+		target := b.BingURL + "?q=" + url.QueryEscape(q) + "&format=rss"
+		feed, err := fetchSearchFeed(r.Context(), b.Client, target)
 		if err != nil {
+			if braveErr != nil {
+				writeError(w, http.StatusBadGateway,
+					"search failed: brave: "+braveErr.Error()+"; bing: "+err.Error())
+				return
+			}
 			writeError(w, http.StatusBadGateway, "search failed: "+err.Error())
 			return
 		}
@@ -82,13 +110,92 @@ func webSearch(client *http.Client, bingURL string) http.HandlerFunc {
 				break
 			}
 			results = append(results, searchResult{
-				Title:   strings.TrimSpace(html.UnescapeString(item.Title)),
+				Title:   clipRunes(inlineText(item.Title), 200),
 				URL:     strings.TrimSpace(item.Link),
-				Snippet: clipRunes(htmlToText(item.Description), 400),
+				Snippet: clipRunes(inlineText(item.Description), 400),
 			})
 		}
 		writeJSON(w, map[string]any{"results": results})
 	}
+}
+
+type braveResponse struct {
+	Web struct {
+		Results []struct {
+			Title       string `json:"title"`
+			URL         string `json:"url"`
+			Description string `json:"description"`
+		} `json:"results"`
+	} `json:"web"`
+}
+
+// braveSearch is the primary backend. It retries a transport failure once —
+// the studio's shared proxy does blip — but not a 429: the free tier allows
+// one query per second, and retrying only makes the throttle worse. Any error
+// leaves the caller to fall back to Bing.
+func braveSearch(ctx context.Context, client *http.Client, endpoint, key, q string) ([]searchResult, error) {
+	parsed, err := url.Parse(endpoint)
+	if err != nil {
+		return nil, err
+	}
+	params := parsed.Query()
+	params.Set("q", q)
+	params.Set("count", strconv.Itoa(braveCount))
+	params.Set("country", "cn")
+	params.Set("search_lang", "zh-hans")
+	params.Set("safesearch", "moderate")
+	// Descriptions ship with <strong> around the matched words.
+	params.Set("text_decorations", "false")
+	parsed.RawQuery = params.Encode()
+
+	var lastErr error
+	for attempt := 0; attempt < 2; attempt++ {
+		if attempt > 0 {
+			select {
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			case <-time.After(300 * time.Millisecond):
+			}
+		}
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, parsed.String(), nil)
+		if err != nil {
+			return nil, err
+		}
+		req.Header.Set("X-Subscription-Token", key)
+		req.Header.Set("Accept", "application/json")
+		req.Header.Set("User-Agent", toolUserAgent)
+		resp, err := client.Do(req)
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		if resp.StatusCode != http.StatusOK {
+			body, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
+			_ = resp.Body.Close()
+			lastErr = fmt.Errorf("upstream returned %s: %s", resp.Status, strings.TrimSpace(string(body)))
+			continue
+		}
+		var payload braveResponse
+		err = json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&payload)
+		_ = resp.Body.Close()
+		if err != nil {
+			lastErr = fmt.Errorf("unreadable search response: %w", err)
+			continue
+		}
+		results := make([]searchResult, 0, braveCount)
+		for _, hit := range payload.Web.Results {
+			if len(results) == braveCount {
+				break
+			}
+			results = append(results, searchResult{
+				Title:   clipRunes(inlineText(hit.Title), 200),
+				URL:     strings.TrimSpace(hit.URL),
+				Snippet: clipRunes(inlineText(hit.Description), 400),
+			})
+		}
+		return results, nil
+	}
+	return nil, lastErr
 }
 
 // fetchSearchFeed retries the whole request, decode included. The shared proxy
@@ -295,6 +402,15 @@ func htmlToText(page string) string {
 		}
 	}
 	return blankRE.ReplaceAllString(strings.Join(lines, "\n"), "\n")
+}
+
+// inlineText flattens one snippet of markup without turning tags into line
+// breaks: a search description is one sentence, and htmlToText would split it
+// into a stack of newsprint in the model's context.
+func inlineText(s string) string {
+	s = tagRE.ReplaceAllString(s, "")
+	s = html.UnescapeString(s)
+	return strings.TrimSpace(spaceRE.ReplaceAllString(s, " "))
 }
 
 func pageTitle(page string) string {

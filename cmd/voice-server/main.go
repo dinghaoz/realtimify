@@ -54,6 +54,8 @@ func main() {
 
 		provider        = flag.String("provider", "gemini", "default backend bundle: gemini | doubao")
 		bingURL         = flag.String("bing-url", "https://cn.bing.com/search", "Bing endpoint for the demo web_search tool")
+		braveKey        = flag.String("brave-key", os.Getenv("BRAVE_SEARCH_API_KEY"), "Brave Search key; when set, web_search tries Brave before Bing")
+		braveURL        = flag.String("brave-url", "https://api.search.brave.com/res/v1/web/search", "Brave Search endpoint")
 		openaiKey       = flag.String("openai-key", os.Getenv("DEEPSEEK_API_KEY"), "OpenAI-compatible LLM key (DeepSeek / Ark)")
 		openaiURL       = flag.String("openai-url", os.Getenv("DEEPSEEK_URL"), "OpenAI-compatible base URL (empty = https://api.deepseek.com)")
 		openaiModel     = flag.String("openai-model", "deepseek-chat", "OpenAI-compatible model name")
@@ -221,7 +223,9 @@ func main() {
 	// CORS and must not hold search keys, so the same origin runs them behind
 	// the same access key.
 	toolClient := newToolClient()
-	mux.Handle("/tools/web_search", authorized(srv, webSearch(toolClient, *bingURL)))
+	mux.Handle("/tools/web_search", authorized(srv, webSearch(searchBackend{
+		Client: toolClient, BraveKey: *braveKey, BraveURL: *braveURL, BingURL: *bingURL,
+	})))
 	mux.Handle("/tools/fetch_url", authorized(srv, fetchURL(toolClient)))
 
 	httpSrv := &http.Server{
@@ -232,7 +236,8 @@ func main() {
 
 	go func() {
 		logger.Info("voice-server listening", "addr", *listen,
-			"turns", len(script.Turns), "api_key_required", *apiKey != "")
+			"turns", len(script.Turns), "api_key_required", *apiKey != "",
+			"brave_search", *braveKey != "")
 		if err := httpSrv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
 			logger.Error("listen", "err", err)
 			os.Exit(1)

@@ -3,10 +3,12 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"sync"
 	"testing"
 
 	"github.com/dinghaoz/realtimify"
@@ -41,7 +43,7 @@ func TestWebSearchParsesBingRSS(t *testing.T) {
 
 	rec := httptest.NewRecorder()
 	req := httptest.NewRequest(http.MethodGet, "/tools/web_search?q="+url.QueryEscape("杭州"), nil)
-	webSearch(bing.Client(), bing.URL).ServeHTTP(rec, req)
+	webSearch(searchBackend{Client: bing.Client(), BingURL: bing.URL}).ServeHTTP(rec, req)
 
 	require.Equal(t, http.StatusOK, rec.Code)
 	require.Equal(t, "杭州", gotQuery)
@@ -74,7 +76,7 @@ func TestWebSearchSurvivesAProxyBlip(t *testing.T) {
 	t.Cleanup(bing.Close)
 
 	rec := httptest.NewRecorder()
-	webSearch(bing.Client(), bing.URL).ServeHTTP(rec,
+	webSearch(searchBackend{Client: bing.Client(), BingURL: bing.URL}).ServeHTTP(rec,
 		httptest.NewRequest(http.MethodGet, "/tools/web_search?q=%E6%9D%AD%E5%B7%9E", nil))
 
 	require.Equal(t, http.StatusOK, rec.Code)
@@ -89,7 +91,7 @@ func TestWebSearchGivesUpAfterThreeFailures(t *testing.T) {
 	t.Cleanup(bing.Close)
 
 	rec := httptest.NewRecorder()
-	webSearch(bing.Client(), bing.URL).ServeHTTP(rec,
+	webSearch(searchBackend{Client: bing.Client(), BingURL: bing.URL}).ServeHTTP(rec,
 		httptest.NewRequest(http.MethodGet, "/tools/web_search?q=x", nil))
 
 	require.Equal(t, http.StatusBadGateway, rec.Code)
@@ -112,7 +114,7 @@ func TestWebSearchSurvivesAnEmptyResponse(t *testing.T) {
 	t.Cleanup(bing.Close)
 
 	rec := httptest.NewRecorder()
-	webSearch(bing.Client(), bing.URL).ServeHTTP(rec,
+	webSearch(searchBackend{Client: bing.Client(), BingURL: bing.URL}).ServeHTTP(rec,
 		httptest.NewRequest(http.MethodGet, "/tools/web_search?q=%E6%9D%AD%E5%B7%9E", nil))
 
 	require.Equal(t, http.StatusOK, rec.Code)
@@ -123,10 +125,108 @@ func TestWebSearchSurvivesAnEmptyResponse(t *testing.T) {
 func TestWebSearchRequiresAQuery(t *testing.T) {
 	rec := httptest.NewRecorder()
 	req := httptest.NewRequest(http.MethodGet, "/tools/web_search", nil)
-	fetch := webSearch(http.DefaultClient, "http://unused")
+	fetch := webSearch(searchBackend{Client: http.DefaultClient, BingURL: "http://unused"})
 	fetch.ServeHTTP(rec, req)
 	require.Equal(t, http.StatusBadRequest, rec.Code)
 	require.Contains(t, rec.Body.String(), "q is required")
+}
+
+// braveStub answers a Brave call and records the request it saw.
+func braveStub(t *testing.T, status int, body string) (*httptest.Server, func() *http.Request) {
+	t.Helper()
+	var (
+		mu  sync.Mutex
+		got *http.Request
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		got = r.Clone(r.Context())
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(status)
+		_, _ = io.WriteString(w, body)
+	}))
+	t.Cleanup(srv.Close)
+	return srv, func() *http.Request {
+		mu.Lock()
+		defer mu.Unlock()
+		return got
+	}
+}
+
+// TestWebSearchPrefersBrave: Brave's Chinese results are the reason for the
+// key; when it answers, Bing must not even be called.
+func TestWebSearchPrefersBrave(t *testing.T) {
+	brave, lastRequest := braveStub(t, http.StatusOK, `{"web":{"results":[
+		{"title":"杭州天气预报_中国天气网","url":"https://www.weather.com.cn/weather/101210101.shtml",
+		 "description":"杭州今天<strong>多云</strong>，15~24℃。"},
+		{"title":"杭州 - 维基百科","url":"https://zh.wikipedia.org/wiki/杭州市","description":"浙江省省会"}]}}`)
+	bing := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.Error("Bing must not be asked while Brave answers")
+	}))
+	t.Cleanup(bing.Close)
+
+	rec := httptest.NewRecorder()
+	webSearch(searchBackend{
+		Client: brave.Client(), BraveKey: "secret", BraveURL: brave.URL, BingURL: bing.URL,
+	}).ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/tools/web_search?q=%E6%9D%AD%E5%B7%9E%E5%A4%A9%E6%B0%94", nil))
+
+	require.Equal(t, http.StatusOK, rec.Code)
+	var out struct {
+		Results []searchResult `json:"results"`
+	}
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &out))
+	require.Len(t, out.Results, 2)
+	require.Equal(t, "杭州天气预报_中国天气网", out.Results[0].Title)
+	require.Equal(t, "杭州今天多云，15~24℃。", out.Results[0].Snippet,
+		"<strong> markup is stripped before the model sees it")
+
+	seen := lastRequest()
+	require.NotNil(t, seen)
+	require.Equal(t, "secret", seen.Header.Get("X-Subscription-Token"))
+	require.Equal(t, "杭州天气", seen.URL.Query().Get("q"))
+	require.Equal(t, "cn", seen.URL.Query().Get("country"))
+	require.Equal(t, "zh-hans", seen.URL.Query().Get("search_lang"))
+}
+
+// TestWebSearchFallsBackToBingWhenBraveIsThrottled: the free tier allows one
+// query per second; a burst must still answer instead of telling the caller it
+// cannot look anything up.
+func TestWebSearchFallsBackToBingWhenBraveIsThrottled(t *testing.T) {
+	brave, _ := braveStub(t, http.StatusTooManyRequests, `{"error":"rate limited"}`)
+	bing := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/xml")
+		_, _ = w.Write([]byte(`<rss version="2.0"><channel><item><title>杭州</title><link>https://example.com</link><description>ok</description></item></channel></rss>`))
+	}))
+	t.Cleanup(bing.Close)
+
+	rec := httptest.NewRecorder()
+	webSearch(searchBackend{
+		Client: brave.Client(), BraveKey: "secret", BraveURL: brave.URL, BingURL: bing.URL,
+	}).ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/tools/web_search?q=%E6%9D%AD%E5%B7%9E", nil))
+
+	require.Equal(t, http.StatusOK, rec.Code)
+	require.Contains(t, rec.Body.String(), `"title":"杭州"`)
+}
+
+// TestWebSearchReportsBothBackendsWhenBothFail: the page shows this error, so
+// it has to say which backend failed and why.
+func TestWebSearchReportsBothBackendsWhenBothFail(t *testing.T) {
+	brave, _ := braveStub(t, http.StatusUnauthorized, `{"error":"bad key"}`)
+	bing := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, "bad gateway", http.StatusBadGateway)
+	}))
+	t.Cleanup(bing.Close)
+
+	rec := httptest.NewRecorder()
+	webSearch(searchBackend{
+		Client: brave.Client(), BraveKey: "secret", BraveURL: brave.URL, BingURL: bing.URL,
+	}).ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/tools/web_search?q=x", nil))
+
+	require.Equal(t, http.StatusBadGateway, rec.Code)
+	require.Contains(t, rec.Body.String(), "brave")
+	require.Contains(t, rec.Body.String(), "bing")
+	require.Contains(t, rec.Body.String(), "401")
 }
 
 func TestFetchURLReturnsReadableText(t *testing.T) {

@@ -142,12 +142,47 @@ func (o *OpenAILLM) buildRequest(req LLMRequest, model string) openaiChatRequest
 				Function: openaiToolDecl{
 					Name:        decl.Name,
 					Description: decl.Description,
-					Parameters:  decl.Parameters,
+					Parameters:  openaiSchema(decl.Parameters),
 				},
 			})
 		}
 	}
 	return out
+}
+
+// openaiSchema rewrites a parameter schema into the casing this API expects.
+// The wire protocol mirrors Gemini Live, so declarations arrive with Gemini's
+// uppercase type names (OBJECT, STRING, …), which chat-completions rejects.
+func openaiSchema(raw json.RawMessage) json.RawMessage {
+	if len(raw) == 0 {
+		return raw
+	}
+	var v any
+	if err := json.Unmarshal(raw, &v); err != nil {
+		return raw
+	}
+	lowerSchemaTypes(v)
+	out, err := json.Marshal(v)
+	if err != nil {
+		return raw
+	}
+	return out
+}
+
+func lowerSchemaTypes(v any) {
+	switch x := v.(type) {
+	case map[string]any:
+		if t, ok := x["type"].(string); ok {
+			x["type"] = strings.ToLower(t)
+		}
+		for _, child := range x {
+			lowerSchemaTypes(child)
+		}
+	case []any:
+		for _, child := range x {
+			lowerSchemaTypes(child)
+		}
+	}
 }
 
 // --- wire shapes (chat completions) ---

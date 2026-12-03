@@ -443,6 +443,90 @@
     for (const btn of providersEl.children) btn.disabled = !enabled;
   }
 
+  // ---- tools ------------------------------------------------------------
+  // In the Live protocol the client declares the functions and runs them; the
+  // model only asks. Two run in the browser; the web ones call same-origin
+  // endpoints (/tools/…) because CORS blocks the open web from here.
+  const DEMO_TOOLS = [{ functionDeclarations: [
+    {
+      name: 'get_current_time',
+      description: 'Return the caller\'s current local date and time. Call this whenever the caller asks what time or date it is; never guess it.',
+    },
+    {
+      name: 'roll_dice',
+      description: 'Roll one six-sided die and return the result. Call this when the caller asks for a die roll or a random number from one to six.',
+    },
+    {
+      name: 'web_search',
+      description: 'Search the web and return the top results (title, url, snippet). Call this for current events, facts you are unsure of, or anything happening outside the conversation.',
+      parameters: {
+        type: 'OBJECT',
+        properties: {
+          query: { type: 'STRING', description: 'Search keywords, in the caller\'s language' },
+        },
+        required: ['query'],
+      },
+    },
+    {
+      name: 'fetch_url',
+      description: 'Open one web page and return its readable text. Call this after web_search when a snippet is not enough, or when the caller gives a URL.',
+      parameters: {
+        type: 'OBJECT',
+        properties: {
+          url: { type: 'STRING', description: 'Absolute http(s) URL' },
+        },
+        required: ['url'],
+      },
+    },
+  ] }];
+  async function runTool(name, args) {
+    args = args || {};
+    if (name === 'get_current_time') {
+      const now = new Date();
+      return { local_time: now.toLocaleString('zh-CN', { hour12: false }), iso: now.toISOString() };
+    }
+    if (name === 'roll_dice') {
+      return { result: 1 + Math.floor(Math.random() * 6) };
+    }
+    if (name === 'web_search') {
+      const query = String(args.query || '').trim();
+      if (!query) throw new Error('query is required');
+      return await toolRequest('tools/web_search?q=' + encodeURIComponent(query));
+    }
+    if (name === 'fetch_url') {
+      const target = String(args.url || '').trim();
+      if (!target) throw new Error('url is required');
+      return await toolRequest('tools/fetch_url?url=' + encodeURIComponent(target));
+    }
+    throw new Error('unknown tool: ' + name);
+  }
+  async function toolRequest(path) {
+    // The access key travels as a header, not in the query: proxy access logs
+    // record query strings, and the page already gives the key to anyone
+    // holding this link.
+    const headers = accessKey ? { Authorization: 'Bearer ' + accessKey } : {};
+    const resp = await fetch(basePath + path, { cache: 'no-store', headers });
+    const body = await resp.json().catch(() => ({}));
+    if (!resp.ok) throw new Error(body.error || ('HTTP ' + resp.status));
+    return body;
+  }
+  async function handleToolCall(tc) {
+    const calls = tc.functionCalls || [];
+    if (!calls.length) return;
+    addMessage('sys', '🔧 ' + calls.map(c => c.name + '()').join(' · '));
+    const responses = [];
+    for (const call of calls) {
+      let response;
+      try { response = await runTool(call.name, call.args); }
+      catch (e) { response = { error: String(e && e.message ? e.message : e) }; }
+      dbg('tool ' + call.name + ' -> ' + JSON.stringify(response).slice(0, 200));
+      responses.push({ id: call.id, name: call.name, response });
+    }
+    // One toolResponse frame carries every response in the batch; Gemini
+    // rejects a split answer.
+    send({ toolResponse: { functionResponses: responses } });
+  }
+
   // ---- websocket --------------------------------------------------------
   let ws = null;
   let ready = false;
@@ -461,6 +545,7 @@
           inputAudioTranscription: {},
           outputAudioTranscription: {},
           provider: providerId || undefined,
+          tools: DEMO_TOOLS,
         }}));
       };
       ws.onmessage = ev => {
@@ -471,6 +556,10 @@
           dbg('setup complete');
           for (const frame of pendingSend.splice(0)) ws.send(frame);
           if (!settled) { settled = true; resolve(); }
+          return;
+        }
+        if (msg.toolCall) {
+          handleToolCall(msg.toolCall);
           return;
         }
         const sc = msg.serverContent;

@@ -53,6 +53,7 @@ func main() {
 		system      = flag.String("system", "你是一个实时语音助手。回答口语化、简短，最多两句话。", "fallback system instruction")
 
 		provider        = flag.String("provider", "gemini", "default backend bundle: gemini | doubao")
+		bingURL         = flag.String("bing-url", "https://cn.bing.com/search", "Bing endpoint for the demo web_search tool")
 		openaiKey       = flag.String("openai-key", os.Getenv("DEEPSEEK_API_KEY"), "OpenAI-compatible LLM key (DeepSeek / Ark)")
 		openaiURL       = flag.String("openai-url", os.Getenv("DEEPSEEK_URL"), "OpenAI-compatible base URL (empty = https://api.deepseek.com)")
 		openaiModel     = flag.String("openai-model", "deepseek-chat", "OpenAI-compatible model name")
@@ -215,6 +216,13 @@ func main() {
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte("ok\n"))
 	})
+
+	// Demo tools the page cannot run by itself: the browser has no way around
+	// CORS and must not hold search keys, so the same origin runs them behind
+	// the same access key.
+	toolClient := newToolClient()
+	mux.Handle("/tools/web_search", authorized(srv, webSearch(toolClient, *bingURL)))
+	mux.Handle("/tools/fetch_url", authorized(srv, fetchURL(toolClient)))
 
 	httpSrv := &http.Server{
 		Addr:              *listen,

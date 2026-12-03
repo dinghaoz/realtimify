@@ -189,6 +189,22 @@ func TestOpenAIStopsReadingAtDone(t *testing.T) {
 	}
 }
 
+// TestOpenAILowercasesGeminiParameterSchema: the Live wire protocol declares
+// parameters in Gemini's casing (OBJECT, STRING); chat-completions rejects it.
+func TestOpenAILowercasesGeminiParameterSchema(t *testing.T) {
+	req := (&OpenAILLM{}).buildRequest(LLMRequest{
+		Prompt: "hi",
+		Tools: []Tool{{FunctionDeclarations: []FunctionDeclaration{{
+			Name:       "web_search",
+			Parameters: json.RawMessage(`{"type":"OBJECT","properties":{"query":{"type":"STRING"}},"required":["query"]}`),
+		}}}},
+	}, "m")
+
+	require.Len(t, req.Tools, 1)
+	require.JSONEq(t, `{"type":"object","properties":{"query":{"type":"string"}},"required":["query"]}`,
+		string(req.Tools[0].Function.Parameters))
+}
+
 func TestOpenAIHTTPErrorIncludesTheBody(t *testing.T) {
 	llm, _ := sseServer(t, http.StatusUnauthorized, `{"error":{"message":"bad key"}}`)
 	_, err := llm.Stream(context.Background(), LLMRequest{Prompt: "hi"}, nil)

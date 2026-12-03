@@ -45,6 +45,10 @@ type BytePlusTTS struct {
 	Language string
 	// Model is an optional TTS model name; empty uses the account default.
 	Model string
+	// SpeechRate is the provider-default pace offset, in percent of natural
+	// speed: 100 is 2x, -50 is 0.5x. Zero keeps the vendor default; a session's
+	// TTSOptions.SpeechRate overrides it.
+	SpeechRate int
 	HTTP  *http.Client
 }
 
@@ -77,14 +81,24 @@ func (t *BytePlusTTS) Speak(ctx context.Context, text string, opts TTSOptions, o
 	if sampleRate <= 0 {
 		sampleRate = OutputSampleRate
 	}
+	speechRate := opts.SpeechRate
+	if speechRate == 0 {
+		speechRate = t.SpeechRate
+	}
 
+	audioParams := map[string]any{
+		"format":      "pcm",
+		"sample_rate": sampleRate,
+	}
+	// Omitted at 0: the vendor treats a missing rate as its natural pace, and
+	// sending an explicit 0 is not documented to mean the same thing.
+	if speechRate != 0 {
+		audioParams["speech_rate"] = speechRate
+	}
 	params := map[string]any{
-		"text":    text,
-		"speaker": speaker,
-		"audio_params": map[string]any{
-			"format":      "pcm",
-			"sample_rate": sampleRate,
-		},
+		"text":         text,
+		"speaker":      speaker,
+		"audio_params": audioParams,
 	}
 	language := opts.Language
 	if language == "" {

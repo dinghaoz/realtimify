@@ -73,6 +73,11 @@ type TTSOptions struct {
 	// SampleRate is the PCM rate handed to onPCM. Zero means the provider's
 	// default, which is 24000 for every implementation shipped here.
 	SampleRate int
+	// SpeechRate speeds synthesis up (positive) or slows it down (negative) as
+	// a percentage of the vendor's natural pace: 100 is 2x, -50 is 0.5x. Zero
+	// keeps the vendor default. Only implementations that accept a rate at
+	// synthesis time act on it.
+	SpeechRate int
 }
 
 // LLMOptions configures the text-generation stage.

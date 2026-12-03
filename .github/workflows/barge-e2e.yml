@@ -6,8 +6,9 @@ name: Barge-in E2E
 # syllable ("巴菲特家族是干什么的？" showing up as "干什么的？").
 #
 # It spends vendor credits, so it does not run on every push: dispatch it when
-# the page, the endpointer or a vendor client changes. Requires the
-# BYTEPLUS_API_KEY / VERTEX_API_KEY / VERTEX_PROJECT_ID repository secrets.
+# the page, the endpointer or a vendor client changes. The credentials live in
+# the vendor-e2e environment, which only main may use — a branch pushed to this
+# public repository cannot spend them.
 
 on:
   workflow_dispatch:
@@ -22,6 +23,7 @@ jobs:
   barge:
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    environment: vendor-e2e
     steps:
       - uses: actions/checkout@v4
 

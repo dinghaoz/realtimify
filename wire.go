@@ -137,10 +137,16 @@ type FunctionDeclaration struct {
 
 // FunctionCall is the model asking the client to run a function. Args is kept
 // as raw JSON so the server never re-encodes a caller's payload.
+//
+// ThoughtSignature is Gemini's opaque token attached to the part that carried
+// the call. Gemini 3 rejects a history that replays the call without it
+// ("Function call is missing a thought_signature"), so it must travel back
+// verbatim on the same part.
 type FunctionCall struct {
-	ID   string          `json:"id,omitempty"`
-	Name string          `json:"name"`
-	Args json.RawMessage `json:"args,omitempty"`
+	ID               string          `json:"id,omitempty"`
+	Name             string          `json:"name"`
+	Args             json.RawMessage `json:"args,omitempty"`
+	ThoughtSignature string          `json:"thoughtSignature,omitempty"`
 }
 
 // FunctionResponse is the client's answer to a FunctionCall.

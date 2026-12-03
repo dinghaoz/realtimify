@@ -144,7 +144,7 @@ func TestGeminiLLMParsesToolCall(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "text/event-stream")
 		_, _ = fmt.Fprint(w, `data: {"candidates":[{"content":{"role":"model","parts":[`+
-			`{"functionCall":{"name":"book","args":{"hour":15}}},`+
+			`{"functionCall":{"name":"book","args":{"hour":15}},"thoughtSignature":"sig-1"},`+
 			`{"text":"ignored because a tool call ends the turn"}]}}]}`+"\n\n")
 	}))
 	t.Cleanup(srv.Close)
@@ -157,6 +157,39 @@ func TestGeminiLLMParsesToolCall(t *testing.T) {
 	require.Equal(t, "book", res.ToolCalls[0].Name)
 	require.Equal(t, "call_1", res.ToolCalls[0].ID)
 	require.JSONEq(t, `{"hour":15}`, string(res.ToolCalls[0].Args))
+	// Gemini 3 rejects a replayed call that lost its signature.
+	require.Equal(t, "sig-1", res.ToolCalls[0].ThoughtSignature)
+}
+
+func TestGeminiLLMReplaysThoughtSignature(t *testing.T) {
+	var gotBody geminiGenerateRequest
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		require.NoError(t, json.NewDecoder(r.Body).Decode(&gotBody))
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = fmt.Fprint(w, `data: {"candidates":[{"content":{"parts":[{"text":"ok"}]}}]}`+"\n\n")
+	}))
+	t.Cleanup(srv.Close)
+
+	llm := &GeminiLLM{BaseURL: srv.URL, Project: "p", Model: "m", APIKey: "k"}
+	_, err := llm.Stream(context.Background(), LLMRequest{
+		History: []LLMMessage{
+			{Role: "user", Text: "书订了吗"},
+			{Role: "model", ToolCalls: []FunctionCall{{
+				ID: "call_1", Name: "book", Args: json.RawMessage(`{"hour":15}`), ThoughtSignature: "sig-1",
+			}}},
+			{Role: "user", ToolResults: []FunctionResponse{{
+				ID: "call_1", Name: "book", Response: json.RawMessage(`{"ok":true}`),
+			}}},
+		},
+		Prompt: "继续",
+	}, nil)
+	require.NoError(t, err)
+
+	require.Len(t, gotBody.Contents, 4)
+	callPart := gotBody.Contents[1].Parts[0]
+	require.NotNil(t, callPart.FunctionCall)
+	require.Equal(t, "book", callPart.FunctionCall.Name)
+	require.Equal(t, "sig-1", callPart.ThoughtSignature)
 }
 
 func TestGeminiLLMSkipsThoughtParts(t *testing.T) {

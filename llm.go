@@ -175,10 +175,13 @@ func (g *GeminiLLM) buildRequest(req LLMRequest) geminiGenerateRequest {
 			parts = append(parts, geminiPart{Text: m.Text})
 		}
 		for _, call := range m.ToolCalls {
-			parts = append(parts, geminiPart{FunctionCall: &geminiFunctionCall{
-				Name: call.Name,
-				Args: call.Args,
-			}})
+			parts = append(parts, geminiPart{
+				FunctionCall: &geminiFunctionCall{
+					Name: call.Name,
+					Args: call.Args,
+				},
+				ThoughtSignature: call.ThoughtSignature,
+			})
 		}
 		for _, result := range m.ToolResults {
 			parts = append(parts, geminiPart{FunctionResponse: &geminiFunctionResponse{
@@ -231,6 +234,9 @@ type geminiPart struct {
 	FunctionCall     *geminiFunctionCall     `json:"functionCall,omitempty"`
 	FunctionResponse *geminiFunctionResponse `json:"functionResponse,omitempty"`
 	Thought          bool                    `json:"thought,omitempty"`
+	// ThoughtSignature is the opaque token Gemini 3 attaches to the part that
+	// carried a functionCall; a replayed history must include it unchanged.
+	ThoughtSignature string `json:"thoughtSignature,omitempty"`
 }
 
 type geminiFunctionCall struct {
@@ -303,9 +309,10 @@ func readGeminiSSE(body io.Reader, onText func(string) error) (LLMResult, error)
 			for _, part := range cand.Content.Parts {
 				if part.FunctionCall != nil {
 					result.ToolCalls = append(result.ToolCalls, FunctionCall{
-						ID:   fmt.Sprintf("call_%d", len(result.ToolCalls)+1),
-						Name: part.FunctionCall.Name,
-						Args: part.FunctionCall.Args,
+						ID:               fmt.Sprintf("call_%d", len(result.ToolCalls)+1),
+						Name:             part.FunctionCall.Name,
+						Args:             part.FunctionCall.Args,
+						ThoughtSignature: part.ThoughtSignature,
 					})
 					continue
 				}

@@ -70,26 +70,9 @@ func webSearch(client *http.Client, bingURL string) http.HandlerFunc {
 		q = clipRunes(q, 200)
 
 		target := bingURL + "?q=" + url.QueryEscape(q) + "&format=rss"
-		req, err := http.NewRequestWithContext(r.Context(), http.MethodGet, target, nil)
-		if err != nil {
-			writeError(w, http.StatusBadRequest, err.Error())
-			return
-		}
-		req.Header.Set("User-Agent", toolUserAgent)
-		resp, err := doWithRetry(client, req)
+		feed, err := fetchSearchFeed(r.Context(), client, target)
 		if err != nil {
 			writeError(w, http.StatusBadGateway, "search failed: "+err.Error())
-			return
-		}
-		defer func() { _ = resp.Body.Close() }()
-		if resp.StatusCode != http.StatusOK {
-			writeError(w, http.StatusBadGateway, "search returned "+resp.Status)
-			return
-		}
-
-		var feed rssFeed
-		if err := xml.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&feed); err != nil {
-			writeError(w, http.StatusBadGateway, "search response is not RSS: "+err.Error())
 			return
 		}
 
@@ -106,6 +89,48 @@ func webSearch(client *http.Client, bingURL string) http.HandlerFunc {
 		}
 		writeJSON(w, map[string]any{"results": results})
 	}
+}
+
+// fetchSearchFeed retries the whole request, decode included. The shared proxy
+// and Bing itself both answer 5xx — or a 200 with an empty body — under load,
+// and one bad answer used to make the assistant tell the caller it could not
+// look anything up.
+func fetchSearchFeed(ctx context.Context, client *http.Client, target string) (rssFeed, error) {
+	var lastErr error
+	for attempt := 0; attempt < 3; attempt++ {
+		if attempt > 0 {
+			select {
+			case <-ctx.Done():
+				return rssFeed{}, ctx.Err()
+			case <-time.After(time.Duration(attempt) * 400 * time.Millisecond):
+			}
+		}
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, target, nil)
+		if err != nil {
+			return rssFeed{}, err
+		}
+		req.Header.Set("User-Agent", toolUserAgent)
+		req.Header.Set("Accept-Language", "zh-CN,zh;q=0.9,en;q=0.8")
+		resp, err := client.Do(req)
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		if resp.StatusCode != http.StatusOK {
+			lastErr = fmt.Errorf("upstream returned %s", resp.Status)
+			_ = resp.Body.Close()
+			continue
+		}
+		var feed rssFeed
+		err = xml.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&feed)
+		_ = resp.Body.Close()
+		if err != nil {
+			lastErr = fmt.Errorf("unreadable search response: %w", err)
+			continue
+		}
+		return feed, nil
+	}
+	return rssFeed{}, lastErr
 }
 
 // fetchURL returns the readable text of one public web page. The voice model

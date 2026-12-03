@@ -1,0 +1,59 @@
+name: Barge-in E2E
+
+# The browser's voice activity rules only exist in the page, so the unit tests
+# cannot see a regression there. This runs the real page against a real
+# ASR/LLM/TTS stack and fails if an interrupting sentence loses its first
+# syllable ("巴菲特家族是干什么的？" showing up as "干什么的？").
+#
+# It spends vendor credits, so it does not run on every push: dispatch it when
+# the page, the endpointer or a vendor client changes. Requires the
+# BYTEPLUS_API_KEY / VERTEX_API_KEY / VERTEX_PROJECT_ID repository secrets.
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '0 3 * * 1'  # Mondays 03:00 UTC
+
+concurrency:
+  group: barge-e2e
+  cancel-in-progress: false
+
+jobs:
+  barge:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - run: go build -o /tmp/voice-server ./cmd/voice-server
+
+      - run: python3 -m pip install playwright
+      - run: python3 -m playwright install --with-deps chromium
+
+      - name: Start the voice server
+        env:
+          BYTEPLUS_API_KEY: ${{ secrets.BYTEPLUS_API_KEY }}
+          VERTEX_API_KEY: ${{ secrets.VERTEX_API_KEY }}
+          VERTEX_PROJECT_ID: ${{ secrets.VERTEX_PROJECT_ID }}
+        run: |
+          nohup /tmp/voice-server -listen 127.0.0.1:8090 > /tmp/voice-server.log 2>&1 &
+          for _ in $(seq 1 30); do
+            if curl -sf http://127.0.0.1:8090/ > /dev/null; then
+              echo "server is up"; exit 0
+            fi
+            sleep 1
+          done
+          echo "server did not start" >&2
+          cat /tmp/voice-server.log >&2
+          exit 1
+
+      - name: Talk over the assistant
+        run: python3 web/e2e/barge_check.py --url http://127.0.0.1:8090
+
+      - name: Server log
+        if: failure()
+        run: cat /tmp/voice-server.log

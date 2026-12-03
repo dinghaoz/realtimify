@@ -88,6 +88,11 @@ def main() -> int:
     if errors:
         print("console errors:", errors[:3])
 
+    # The transcript alone is not enough: a run where the reply had already
+    # stopped would transcribe the question without ever exercising a barge-in.
+    if not any("turn open (barge-in)" in line for line in dbg.splitlines()):
+        print("FAIL: the page never treated the interruption as a barge-in", file=sys.stderr)
+        return 1
     if not any(EXPECTED in u for u in users):
         print(f"FAIL: no transcript contains {EXPECTED!r}", file=sys.stderr)
         return 1

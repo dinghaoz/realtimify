@@ -153,7 +153,10 @@ func (p *Pipeline) CommitUserTurn(ctx context.Context, sink Sink) (string, error
 	}
 	if text != "" {
 		if err := p.reportTranscript(ctx, turn, sink, text); err != nil {
-			return "", err
+			// The final text is recognized even if the client-facing report could
+			// not be delivered (usually the finalize deadline expired). Returning
+			// it still lets the caller answer the turn the caller actually spoke.
+			return text, err
 		}
 	}
 	return text, nil

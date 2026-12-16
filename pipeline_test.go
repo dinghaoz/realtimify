@@ -687,6 +687,27 @@ func TestPipelineCommitsThePartialWhenTheFinalizerFails(t *testing.T) {
 	require.Equal(t, []string{"你好，今天"}, sink.fragments, "the running line is not resent")
 }
 
+// TestPipelineReturnsTheFinalTranscriptWhenReportingFails: the finalizer can
+// beat the deadline while a newer LastText is still unreported. The report
+// fails on the expired context, but the recognized words must still reach the
+// caller instead of turning the turn into an empty drop.
+func TestPipelineReturnsTheFinalTranscriptWhenReportingFails(t *testing.T) {
+	asr := &fakeASRFactory{}
+	p := NewPipeline(Config{ASR: asr})
+	sink := &ctxCheckingSink{}
+	require.NoError(t, p.PushAudio(context.Background(), []byte{1}, sink))
+	asr.session.finish = func(context.Context) (string, error) {
+		return "  你好，今天  ", nil
+	}
+	expired, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	text, err := p.CommitUserTurn(expired, sink)
+	require.ErrorIs(t, err, context.Canceled)
+	require.Equal(t, "你好，今天", text)
+	require.Empty(t, sink.userText)
+}
+
 // TestPipelineKeepsTranscriptStatePerUtterance: the final of an utterance can
 // arrive after the next one has already started streaming. The two transcripts
 // need separate delta state, or the late final resets the new utterance's line
@@ -940,6 +961,19 @@ type clientBracketedSink struct {
 }
 
 func (clientBracketedSink) ClientBracketedTurn() bool { return true }
+
+// ctxCheckingSink behaves like turnSink on a dead finalize context: the
+// client-facing report fails with the context error.
+type ctxCheckingSink struct {
+	recordingSink
+}
+
+func (s *ctxCheckingSink) UserTranscription(ctx context.Context, text string, final bool) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return s.recordingSink.UserTranscription(ctx, text, final)
+}
 
 type recordingSink struct {
 	userText      []string

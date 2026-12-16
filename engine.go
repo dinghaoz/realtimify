@@ -123,6 +123,17 @@ type PendingToolCalls interface {
 	HasPendingToolCalls() bool
 }
 
+// UserTurnCommitter is an optional engine capability that separates taking the
+// open utterance off the audio path from finalizing it. The server detaches the
+// recognition stream synchronously on its reader goroutine, then runs the
+// returned finalizer off it, so the next utterance's first push cannot land in
+// the stream that is being finalized.
+type UserTurnCommitter interface {
+	// PrepareUserTurnCommit detaches the open utterance and returns a function
+	// that finalizes it. A nil function means no utterance was open.
+	PrepareUserTurnCommit() func(context.Context, Sink) (string, error)
+}
+
 // StreamingRecognizer is an optional engine capability: recognition runs while
 // the caller is still speaking, so Sink.UserTranscription reports partial lines
 // (final=false). When the engine has it, the server confirms a barge-in with

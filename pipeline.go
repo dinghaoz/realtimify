@@ -128,42 +128,64 @@ func (p *Pipeline) PushAudio(ctx context.Context, pcm16k []byte, sink Sink) erro
 // it only touches the turn it took, so the next utterance's running transcript
 // is never reset by a slow final.
 func (p *Pipeline) CommitUserTurn(ctx context.Context, sink Sink) (string, error) {
+	finalize := p.PrepareUserTurnCommit()
+	if finalize == nil {
+		return "", nil
+	}
+	return finalize(ctx, sink)
+}
+
+// PrepareUserTurnCommit detaches the open recognition stream before returning
+// the finalizer, so a caller running that finalizer on another goroutine cannot
+// let the next utterance's audio enter the stream being finalized.
+func (p *Pipeline) PrepareUserTurnCommit() func(context.Context, Sink) (string, error) {
 	p.asrMu.Lock()
 	turn := p.asr
 	p.asr = nil
 	p.asrMu.Unlock()
 	if turn == nil {
-		return "", nil
+		return nil
 	}
+	return func(ctx context.Context, sink Sink) (string, error) {
+		return p.commitUserTurn(ctx, turn, sink)
+	}
+}
+
+func (p *Pipeline) commitUserTurn(ctx context.Context, turn *asrTurn, sink Sink) (string, error) {
 	defer turn.finish()
 	defer func() { _ = turn.handle.Close() }()
 
 	text, finishErr := turn.handle.Finish(ctx)
 	text = strings.TrimSpace(text)
+	// Fence the final line and read the spoken fallback under the same report
+	// lock. A late partial callback then lands either completely before this
+	// final decision or is dropped by finalized, never between the fallback
+	// snapshot and the committed line.
+	turn.reportMu.Lock()
+	defer turn.reportMu.Unlock()
+	turn.finalized = true
+	p.asrMu.Lock()
+	previous := turn.spoken
+	p.asrMu.Unlock()
 	if finishErr != nil && text == "" {
 		// The finalizer failed or ran out of time. What the caller already
 		// heard is the best transcript available; answering it beats dropping
 		// the turn as if nothing was said.
-		if previous := p.spokenOf(turn); previous != "" {
-			p.sealTranscript(turn)
+		if previous != "" {
 			return previous, nil
 		}
-		p.sealTranscript(turn)
 		return "", finishErr
 	}
 	// A recognizer's final pass may drop a leading fragment it already showed
 	// as a partial (Volcengine does this when the utterance opens hot). The
 	// caller already saw that text, so keep the fuller line rather than
 	// silently rewriting the turn to its tail.
-	previous := p.spokenOf(turn)
 	if text == "" || (previous != "" && strings.HasSuffix(previous, text) && len(text) < len(previous)) {
 		text = previous
 	}
 	var reportErr error
 	if text != "" {
-		reportErr = p.reportFinalTranscript(ctx, turn, sink, text)
-	} else {
-		p.sealTranscript(turn)
+		reportErr = p.reportTranscriptLocked(ctx, turn, sink, text)
 	}
 	if reportErr != nil {
 		// The final text is recognized even if the client-facing report could
@@ -182,12 +204,6 @@ func (p *Pipeline) CommitUserTurn(ctx context.Context, sink Sink) (string, error
 		return text, finishErr
 	}
 	return text, nil
-}
-
-func (p *Pipeline) spokenOf(turn *asrTurn) string {
-	p.asrMu.Lock()
-	defer p.asrMu.Unlock()
-	return turn.spoken
 }
 
 // watchUtteranceEnd hands the recognizer's own end-of-utterance decision to the
@@ -226,26 +242,6 @@ func (p *Pipeline) reportTranscript(ctx context.Context, turn *asrTurn, sink Sin
 		return nil
 	}
 	return p.reportTranscriptLocked(ctx, turn, sink, text)
-}
-
-// reportFinalTranscript reports the final line and fences every later partial
-// callback for this utterance. The fence is set under the same lock that
-// serializes reports, so a partial already in flight either finishes before the
-// final or is dropped after it.
-func (p *Pipeline) reportFinalTranscript(ctx context.Context, turn *asrTurn, sink Sink, text string) error {
-	turn.reportMu.Lock()
-	defer turn.reportMu.Unlock()
-	if turn.finalized {
-		return nil
-	}
-	turn.finalized = true
-	return p.reportTranscriptLocked(ctx, turn, sink, text)
-}
-
-func (p *Pipeline) sealTranscript(turn *asrTurn) {
-	turn.reportMu.Lock()
-	turn.finalized = true
-	turn.reportMu.Unlock()
 }
 
 func (p *Pipeline) reportTranscriptLocked(ctx context.Context, turn *asrTurn, sink Sink, text string) error {
@@ -533,7 +529,6 @@ func (p *Pipeline) generate(ctx context.Context, req LLMRequest, sink Sink) erro
 	p.mu.Lock()
 	p.pending = res.ToolCalls
 	p.mu.Unlock()
-
 	if len(res.ToolCalls) > 0 {
 		if err := sink.ToolCall(ctx, res.ToolCalls); err != nil {
 			// The client never received the call, so leaving it pending would
@@ -544,7 +539,9 @@ func (p *Pipeline) generate(ctx context.Context, req LLMRequest, sink Sink) erro
 			p.discardAssistantToolCalls(res.ToolCalls)
 			return err
 		}
-		return nil
+		// The tool-call step is a model generation too; its continuation runs
+		// another LLM call with its own usage.
+		return sink.Usage(ctx, res.Usage)
 	}
 	if err := sink.Usage(ctx, res.Usage); err != nil {
 		return err

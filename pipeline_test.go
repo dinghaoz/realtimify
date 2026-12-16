@@ -62,7 +62,8 @@ func TestPipelineToolCallResumesWithResults(t *testing.T) {
 
 	require.NoError(t, p.Respond(context.Background(), "订会议室", sink))
 	require.Len(t, sink.toolCalls, 1)
-	require.False(t, sink.turnComplete, "a tool call is not a turn boundary")
+	require.True(t, sink.turnComplete == false, "a tool call is not a turn boundary")
+	require.Len(t, sink.usageFrames, 1, "the tool-call generation reports its usage too")
 
 	llm.toolCalls = nil
 	llm.fragments = []string{"订好了。"}
@@ -71,6 +72,8 @@ func TestPipelineToolCallResumesWithResults(t *testing.T) {
 	}}, sink))
 
 	require.True(t, sink.turnComplete)
+	require.Len(t, sink.usageFrames, 2, "both generations in a tool turn report usage")
+	require.Equal(t, 10, sink.usageFrames[0].TotalTokenCount+sink.usageFrames[1].TotalTokenCount)
 	require.Equal(t, []string{"稍等。", "订好了。"}, sink.assistantText)
 	// The function-call turn and the function-response turn are replayed to the
 	// model on the next request.
@@ -798,6 +801,37 @@ func TestPipelineKeepsTranscriptStatePerUtterance(t *testing.T) {
 		"B's second partial is a delta of B's own line, not the whole line again")
 }
 
+// TestPipelinePrepareDetachesRecognitionStreamSynchronously: the server detaches
+// the open utterance before running the finalizer off the reader goroutine, so
+// the next utterance's first audio frames cannot enter the stream being
+// finalized.
+func TestPipelinePrepareDetachesRecognitionStreamSynchronously(t *testing.T) {
+	asr := &fakeASRFactory{}
+	p := NewPipeline(Config{ASR: asr})
+	sink := &fragmentSink{}
+	ctx := context.Background()
+
+	require.NoError(t, p.PushAudio(ctx, []byte{1}, sink))
+	first := asr.session
+	finalize := p.PrepareUserTurnCommit()
+	require.NotNil(t, finalize)
+
+	// The finalizer has not run yet, but the next utterance already opens its own
+	// stream instead of pushing into the one waiting to be finalized.
+	require.NoError(t, p.PushAudio(ctx, []byte{2}, sink))
+	second := asr.session
+	require.NotSame(t, first, second)
+
+	first.finish = func(context.Context) (string, error) { return "第一句", nil }
+	require.NoError(t, p.PushAudio(ctx, []byte{3}, sink))
+	require.Equal(t, 1, first.pushed, "only the detached utterance's frame reached it")
+	require.Equal(t, 2, second.pushed, "the next utterance's frames go to its own stream")
+
+	text, err := finalize(ctx, sink)
+	require.NoError(t, err)
+	require.Equal(t, "第一句", text)
+}
+
 // TestPipelineClosesAFailedTurnOnce: a push error and a concurrent commit can
 // both reach the same recognition stream. Only the owner may close it — two
 // closes race on the vendor socket.
@@ -855,6 +889,7 @@ func TestPipelineRevertsAnUnsentToolCall(t *testing.T) {
 	err := p.Respond(context.Background(), "订会议室", sink)
 	require.ErrorContains(t, err, "write failed")
 	require.False(t, p.HasPendingToolCalls())
+	require.Empty(t, sink.usageFrames, "a tool call the client never received reports no usage")
 	require.Equal(t, []LLMMessage{
 		{Role: "user", Text: "订会议室"},
 		{Role: "assistant", Text: "好的。"},

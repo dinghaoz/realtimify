@@ -909,6 +909,101 @@ func TestServerAnswersATurnCancelledBeforeItsAudio(t *testing.T) {
 	}
 }
 
+// TestServerKeepsTheNewestHeldTranscriptWhenFinalizersFinishOutOfOrder: two
+// voice finalizers are superseded by a newer noise utterance, and the newer one
+// finishes first. The older final arriving later must not overwrite the newer
+// held text and answer the wrong question.
+func TestServerKeepsTheNewestHeldTranscriptWhenFinalizersFinishOutOfOrder(t *testing.T) {
+	engine := newScriptedCommitEngine("第一个问题", "第二个问题", "")
+	ts := newScriptedServer(t, engine)
+	c := dial(t, ts, "", nil)
+	setupSession(t, c)
+
+	speakOneUtterance(t, c)
+	require.Equal(t, 0, <-engine.entered)
+	speakOneUtterance(t, c)
+	require.Equal(t, 1, <-engine.entered)
+	speakOneUtterance(t, c)
+	require.Equal(t, 2, <-engine.entered)
+
+	// The newer utterance finalizes first and is held; the older one arrives
+	// after it and must be dropped.
+	engine.release(1)
+	<-time.After(50 * time.Millisecond)
+	engine.release(0)
+	<-time.After(50 * time.Millisecond)
+	// The third utterance was room noise: the held answer is spoken.
+	engine.release(2)
+
+	require.Equal(t, "第二个问题", <-engine.replies)
+	select {
+	case wrong := <-engine.replies:
+		t.Fatalf("an older held question must not answer, got %q", wrong)
+	case <-time.After(300 * time.Millisecond):
+	}
+}
+
+// TestServerTypedTurnSupersedesAVoiceFinalizer: the caller sends text while a
+// voice utterance is still finalizing. The typed turn owns the conversation, so
+// the slow voice finalizer must not answer after it.
+func TestServerTypedTurnSupersedesAVoiceFinalizer(t *testing.T) {
+	engine := newScriptedCommitEngine("语音问题")
+	ts := newScriptedServer(t, engine)
+	c := dial(t, ts, "", nil)
+	setupSession(t, c)
+
+	speakOneUtterance(t, c)
+	require.Equal(t, 0, <-engine.entered)
+
+	require.NoError(t, c.WriteJSON(ClientEvent{RealtimeInput: &RealtimeInput{Text: "打字问题"}}))
+	require.Equal(t, "打字问题", <-engine.replies)
+
+	// Let the typed turn finish so a stale voice reply would have nowhere to wait.
+	require.NoError(t, c.SetReadDeadline(time.Now().Add(2*time.Second)))
+	for {
+		ev := readEvent(t, c)
+		if sc := ev.ServerContent; sc != nil && sc.TurnComplete {
+			break
+		}
+	}
+
+	engine.release(0)
+	select {
+	case late := <-engine.replies:
+		t.Fatalf("a voice reply superseded by the typed turn must not answer, got %q", late)
+	case <-time.After(300 * time.Millisecond):
+	}
+}
+
+// preparingCommitEngine exposes the optional UserTurnCommitter capability so a
+// server test can assert the recognizer is detached synchronously on commit.
+type preparingCommitEngine struct {
+	*scriptedCommitEngine
+	prepared chan struct{}
+}
+
+func (e *preparingCommitEngine) PrepareUserTurnCommit() func(context.Context, Sink) (string, error) {
+	e.prepared <- struct{}{}
+	return e.scriptedCommitEngine.CommitUserTurn
+}
+
+func TestServerDetachesTheRecognizerBeforeFinalizingOffTheReader(t *testing.T) {
+	base := newScriptedCommitEngine("你好")
+	engine := &preparingCommitEngine{scriptedCommitEngine: base, prepared: make(chan struct{}, 1)}
+	ts := newScriptedServer(t, engine)
+	c := dial(t, ts, "", nil)
+	setupSession(t, c)
+
+	speakOneUtterance(t, c)
+	select {
+	case <-engine.prepared:
+	case <-time.After(2 * time.Second):
+		t.Fatal("the server did not detach the recognition stream on commit")
+	}
+	base.release(0)
+	require.Equal(t, "你好", <-base.replies)
+}
+
 // TestServerDropsAHeldTurnWhenTheNextOneSpeaks: if the utterance that overtook
 // a commit really does hold speech, the held one is stale and must stay
 // unspoken — only the caller's latest words are answered.

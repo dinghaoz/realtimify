@@ -390,7 +390,7 @@ func (s *session) handleRealtimeInput(in *RealtimeInput) bool {
 	}
 
 	if in.Text != "" {
-		s.startTurn(func(ctx context.Context, sink Sink) error {
+		s.startTurnAt(0, in.Text, func(ctx context.Context, sink Sink) error {
 			return engine.Respond(ctx, in.Text, sink)
 		})
 	}
@@ -560,14 +560,33 @@ func (s *session) commitUserTurn() {
 	s.callerSpeaking = false
 	s.finalizing++
 	s.mu.Unlock()
-	go s.finishUserTurn(engine, seq, candidate)
+	// Detach the open recognition stream before going async: the next
+	// utterance's first audio frame arrives on this same reader goroutine and
+	// must open a fresh stream rather than feed the one being finalized.
+	finalize := s.prepareUserTurnCommit(engine)
+	go s.finishUserTurn(engine, seq, candidate, finalize)
 }
 
-func (s *session) finishUserTurn(engine Engine, seq uint64, candidate bool) {
+func (s *session) prepareUserTurnCommit(engine Engine) func(context.Context, Sink) (string, error) {
+	if committer, ok := engine.(UserTurnCommitter); ok {
+		return committer.PrepareUserTurnCommit()
+	}
+	return func(ctx context.Context, sink Sink) (string, error) {
+		return engine.CommitUserTurn(ctx, sink)
+	}
+}
+
+func (s *session) finishUserTurn(engine Engine, seq uint64, candidate bool, finalize func(context.Context, Sink) (string, error)) {
 	ctx, cancel := context.WithTimeout(s.ctx, s.srv.finalizeTimeout())
 	defer cancel()
 	started := time.Now()
-	text, err := engine.CommitUserTurn(ctx, &turnSink{s: s, id: 0})
+	var (
+		text string
+		err  error
+	)
+	if finalize != nil {
+		text, err = finalize(ctx, &turnSink{s: s, id: 0})
+	}
 	if err != nil {
 		s.log.Warn("commit user turn", "err", err, "ms", time.Since(started).Milliseconds())
 	}
@@ -622,7 +641,9 @@ func (s *session) finishUserTurn(engine Engine, seq uint64, candidate bool) {
 // that overtook it commit empty (the caller's "utterance" was room noise).
 func (s *session) holdSupersededTurn(engine Engine, text string, seq uint64) {
 	s.mu.Lock()
-	drop := s.spokenSeq > seq
+	// A newer held turn already won the race; an older finalizer arriving
+	// late must not overwrite it and reset its TTL.
+	drop := s.spokenSeq > seq || (s.heldTranscript != "" && s.heldSeq > seq)
 	if !drop {
 		s.heldTranscript = text
 		s.heldSeq = seq
@@ -661,9 +682,13 @@ func (s *session) answerHeldTurnIfIdle(engine Engine) bool {
 	// caller commit, text turn or newer held transcript may land after a
 	// separate check; installing unconditionally from the stale snapshot would
 	// cancel that turn and answer over it.
+	heldSeq := s.heldSeq
 	s.heldTranscript = ""
 	s.heldSeq = 0
 	turn, old, previous := s.installTurnLocked(cancel, 0, text, nil)
+	if heldSeq > s.spokenSeq {
+		s.spokenSeq = heldSeq
+	}
 	s.mu.Unlock()
 	s.log.Info("answering held turn", "text", text, "ms", held.Milliseconds())
 	s.launchTurn(ctx, turn, old, previous, func(ctx context.Context, sink Sink) error {
@@ -821,14 +846,19 @@ func (s *session) startTurnAt(seq uint64, answerText string, run func(context.Co
 		cancel()
 		return false
 	}
+	turn, old, previous := s.installTurnLocked(cancel, seq, answerText, nil)
 	if answerText != "" {
 		s.heldTranscript = ""
 		s.heldSeq = 0
 		if seq != 0 {
 			s.spokenSeq = seq
+		} else {
+			// A typed turn owns the conversation too: a slow voice finalizer
+			// from before it must be dropped rather than held and answered
+			// after this reply.
+			s.spokenSeq = s.commitSeq
 		}
 	}
-	turn, old, previous := s.installTurnLocked(cancel, seq, answerText, nil)
 	s.mu.Unlock()
 
 	s.launchTurn(ctx, turn, old, previous, run)

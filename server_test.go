@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"io"
 	"log/slog"
 	"net/http"
@@ -1106,6 +1107,70 @@ func (e *blockingFinalizeEngine) SubmitToolResults(context.Context, []FunctionRe
 }
 func (e *blockingFinalizeEngine) UpdateTools(context.Context, []Tool) error { return nil }
 func (e *blockingFinalizeEngine) Close() error                              { return nil }
+
+// commitErrorEngine recognizes a final line but reports a client-facing
+// transcript error, like a finalizer whose deadline expired after the
+// recognizer had already returned words.
+type commitErrorEngine struct {
+	gotText string
+}
+
+func (e *commitErrorEngine) PushAudio(context.Context, []byte, Sink) error { return nil }
+
+func (e *commitErrorEngine) CommitUserTurn(context.Context, Sink) (string, error) {
+	return "你好", errors.New("final transcript report failed")
+}
+
+func (e *commitErrorEngine) Respond(ctx context.Context, userText string, sink Sink) error {
+	e.gotText = userText
+	if err := sink.AssistantTranscription(ctx, "你好呀"); err != nil {
+		return err
+	}
+	return sink.TurnComplete(ctx)
+}
+func (e *commitErrorEngine) SubmitToolResults(context.Context, []FunctionResponse, Sink) error {
+	return nil
+}
+func (e *commitErrorEngine) UpdateTools(context.Context, []Tool) error { return nil }
+func (e *commitErrorEngine) Close() error                              { return nil }
+
+// TestServerAnswersAFinalTranscriptWhoseReportFailed: CommitUserTurn can return
+// both words and an error (the client-facing transcript report failed after
+// recognition). The server must still answer the recognized turn rather than
+// close it as empty.
+func TestServerAnswersAFinalTranscriptWhoseReportFailed(t *testing.T) {
+	engine := &commitErrorEngine{}
+	srv := &Server{
+		Logger:          slog.New(slog.NewTextHandler(io.Discard, nil)),
+		DisableEndpoint: true,
+		Engine:          func(context.Context, *Setup) (Engine, error) { return engine, nil },
+	}
+	ts := httptest.NewServer(srv)
+	t.Cleanup(ts.Close)
+	c := dial(t, ts, "", nil)
+	setupSession(t, c)
+
+	require.NoError(t, c.WriteJSON(ClientEvent{RealtimeInput: &RealtimeInput{ActivityStart: &struct{}{}}}))
+	sendPCM(t, c, make([]byte, 320))
+	require.NoError(t, c.WriteJSON(ClientEvent{RealtimeInput: &RealtimeInput{ActivityEnd: &struct{}{}}}))
+
+	require.NoError(t, c.SetReadDeadline(time.Now().Add(2*time.Second)))
+	sawReply := false
+	for {
+		var ev ServerEvent
+		require.NoError(t, c.ReadJSON(&ev))
+		if sc := ev.ServerContent; sc != nil {
+			if sc.OutputTranscription != nil && sc.OutputTranscription.Text == "你好呀" {
+				sawReply = true
+			}
+			if sc.TurnComplete {
+				break
+			}
+		}
+	}
+	require.Equal(t, "你好", engine.gotText, "recognized words must reach Respond despite the report error")
+	require.True(t, sawReply, "the client must receive the assistant reply")
+}
 
 // TestServerBoundsTheFinalizer: a recognizer that never returns must not leave
 // the turn hanging. Once the budget expires the server closes the turn so the

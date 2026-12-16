@@ -196,6 +196,12 @@ type session struct {
 	// (or the server VAD's open and close). A held answer must not talk over the
 	// caller's next sentence.
 	callerSpeaking bool
+	// toolResponsePending reserves the single turn started by a tool response
+	// from the moment the reader accepts it until that turn finishes. A
+	// duplicate response frame arriving before the first turn has consumed the
+	// pending calls would otherwise cancel the valid reply and then fail for
+	// lack of a pending call.
+	toolResponsePending bool
 	// partials records that the engine streams recognition while the caller is
 	// still speaking, so a barge-in can be confirmed by a word instead of by
 	// energy alone.
@@ -231,6 +237,8 @@ type activeTurn struct {
 	// done closes when the turn's goroutine has returned, including the
 	// history entry it writes for a reply that was cut short.
 	done chan struct{}
+	// onEnd releases session state reserved for this turn, before done closes.
+	onEnd func()
 }
 
 func (s *session) run() {
@@ -571,8 +579,11 @@ func (s *session) finishUserTurn(engine Engine, seq uint64, candidate bool) {
 		if candidate {
 			// The VAD opened this over the reply, but recognition heard nothing:
 			// room noise. The reply must keep playing, and a turnComplete here
-			// would close the client's state for a turn nobody took.
+			// would close the client's state for a turn nobody took. If the
+			// reply already finished while the candidate was open, a held
+			// answer may be waiting with no other turn left to wake it.
 			s.log.Info("barge candidate was noise", "ms", time.Since(started).Milliseconds())
+			s.answerHeldTurnIfIdle(engine)
 			return
 		}
 		s.log.Info("user turn empty", "ms", time.Since(started).Milliseconds())
@@ -629,22 +640,33 @@ func (s *session) holdSupersededTurn(engine Engine, text string, seq uint64) {
 // conversation: no commit is finalizing, no reply is live, and the caller is
 // not mid-sentence. It reports whether it started that reply.
 func (s *session) answerHeldTurnIfIdle(engine Engine) bool {
+	ctx, cancel := context.WithCancel(s.ctx)
 	s.mu.Lock()
 	if s.heldTranscript == "" || s.finalizing > 0 || s.turn != nil || s.callerSpeaking {
 		s.mu.Unlock()
+		cancel()
 		return false
 	}
 	text := s.heldTranscript
 	held := time.Since(s.heldAt)
-	s.heldTranscript = ""
-	s.heldSeq = 0
-	s.mu.Unlock()
 	if held > heldTranscriptTTL {
+		s.heldTranscript = ""
+		s.heldSeq = 0
+		s.mu.Unlock()
+		cancel()
 		s.log.Info("held turn dropped", "text", text, "ms", held.Milliseconds())
 		return false
 	}
+	// Install the turn under the same lock that proved the session idle. A
+	// caller commit, text turn or newer held transcript may land after a
+	// separate check; installing unconditionally from the stale snapshot would
+	// cancel that turn and answer over it.
+	s.heldTranscript = ""
+	s.heldSeq = 0
+	turn, old, previous := s.installTurnLocked(cancel, 0, text, nil)
+	s.mu.Unlock()
 	s.log.Info("answering held turn", "text", text, "ms", held.Milliseconds())
-	s.startTurnAt(0, text, func(ctx context.Context, sink Sink) error {
+	s.launchTurn(ctx, turn, old, previous, func(ctx context.Context, sink Sink) error {
 		return engine.Respond(ctx, text, sink)
 	})
 	return true
@@ -678,14 +700,35 @@ func (s *session) handleToolResponse(tr *ToolResponse) bool {
 	if engine == nil || len(tr.FunctionResponses) == 0 {
 		return true
 	}
+	ctx, cancel := context.WithCancel(s.ctx)
+	s.mu.Lock()
+	// Check and reserve the tool-response turn in one critical section. The
+	// pending-call query, duplicate guard and turn install must agree: two
+	// frames can arrive before the first turn's goroutine consumes the pending
+	// calls, and a duplicate must never cancel that valid reply.
+	if s.toolResponsePending || s.turn != nil || s.finalizing > 0 || s.callerSpeaking {
+		s.mu.Unlock()
+		cancel()
+		s.log.Info("tool response while another turn is active", "results", len(tr.FunctionResponses))
+		return true
+	}
 	if pending, ok := engine.(PendingToolCalls); ok && !pending.HasPendingToolCalls() {
+		s.mu.Unlock()
+		cancel()
 		// A duplicate response, or one for a call already closed because the
 		// caller spoke. Starting a turn would cancel the reply the caller is
 		// listening to and then immediately fail for lack of a pending call.
 		s.log.Info("tool response without a pending call", "results", len(tr.FunctionResponses))
 		return true
 	}
-	s.startTurn(func(ctx context.Context, sink Sink) error {
+	s.toolResponsePending = true
+	turn, old, previous := s.installTurnLocked(cancel, 0, "", func() {
+		s.mu.Lock()
+		s.toolResponsePending = false
+		s.mu.Unlock()
+	})
+	s.mu.Unlock()
+	s.launchTurn(ctx, turn, old, previous, func(ctx context.Context, sink Sink) error {
 		return engine.SubmitToolResults(ctx, tr.FunctionResponses, sink)
 	})
 	return true
@@ -785,18 +828,38 @@ func (s *session) startTurnAt(seq uint64, answerText string, run func(context.Co
 			s.spokenSeq = seq
 		}
 	}
-	old := s.turn
+	turn, old, previous := s.installTurnLocked(cancel, seq, answerText, nil)
+	s.mu.Unlock()
+
+	s.launchTurn(ctx, turn, old, previous, run)
+	return true
+}
+
+// installTurnLocked makes turn the active turn and orders it after any turn
+// still finalizing. The caller holds s.mu.
+func (s *session) installTurnLocked(cancel context.CancelFunc, seq uint64, answerText string, onEnd func()) (turn *activeTurn, old *activeTurn, previous chan struct{}) {
+	old = s.turn
 	s.turn = nil
-	previous := s.lastDone
+	previous = s.lastDone
 	s.turnID++
-	id := s.turnID
-	turn := &activeTurn{id: id, cancel: cancel, text: answerText, seq: seq, done: make(chan struct{})}
+	turn = &activeTurn{
+		id:     s.turnID,
+		cancel: cancel,
+		text:   answerText,
+		seq:    seq,
+		done:   make(chan struct{}),
+		onEnd:  onEnd,
+	}
 	s.turn = turn
 	s.lastDone = turn.done
 	// A turn supersedes any finalization still in flight.
 	s.commitSeq++
-	s.mu.Unlock()
+	return turn, old, previous
+}
 
+// launchTurn interrupts the turn it replaces and runs the new turn on its own
+// goroutine.
+func (s *session) launchTurn(ctx context.Context, turn, old *activeTurn, previous chan struct{}, run func(context.Context, Sink) error) {
 	if old != nil {
 		old.cancel()
 		_ = s.send(ServerEvent{ServerContent: &ServerContent{Interrupted: true}})
@@ -804,7 +867,10 @@ func (s *session) startTurnAt(seq uint64, answerText string, run func(context.Co
 
 	go func() {
 		defer close(turn.done)
-		defer cancel()
+		defer turn.cancel()
+		if turn.onEnd != nil {
+			defer turn.onEnd()
+		}
 		// The turn this one replaces may still be unwinding: an interrupted
 		// reply records the words it already spoke after its context dies. If
 		// this turn appends the caller's next message before that lands, the
@@ -822,7 +888,7 @@ func (s *session) startTurnAt(seq uint64, answerText string, run func(context.Co
 			// was cancelled before it began.
 			return
 		}
-		sink := &turnSink{s: s, id: id}
+		sink := &turnSink{s: s, id: turn.id}
 		started := time.Now()
 		err := run(ctx, sink)
 		cancelled := ctx.Err() != nil || errors.Is(err, context.Canceled)
@@ -837,7 +903,7 @@ func (s *session) startTurnAt(seq uint64, answerText string, run func(context.Co
 				_ = sink.TurnComplete(ctx)
 			}
 		}
-		s.clearTurn(id)
+		s.clearTurn(turn.id)
 		// A held answer may have been waiting for this turn to clear (for
 		// example the empty turn that closed the client's state after a noise
 		// utterance). Nothing else wakes it up.
@@ -845,7 +911,6 @@ func (s *session) startTurnAt(seq uint64, answerText string, run func(context.Co
 			s.answerHeldTurnIfIdle(e)
 		}
 	}()
-	return true
 }
 
 // interrupt cancels the active turn, if any, and tells the client to stop

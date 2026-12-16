@@ -708,6 +708,49 @@ func TestPipelineReturnsTheFinalTranscriptWhenReportingFails(t *testing.T) {
 	require.Empty(t, sink.userText)
 }
 
+// TestPipelineKeepsTheFinalizerErrorWithNonEmptyFinal: a recognizer can return
+// a usable final line together with an error. The transcript must still be
+// delivered, and the error must not be silently swallowed once text is present.
+func TestPipelineKeepsTheFinalizerErrorWithNonEmptyFinal(t *testing.T) {
+	asr := &fakeASRFactory{}
+	p := NewPipeline(Config{ASR: asr})
+	sink := &fragmentSink{}
+	ctx := context.Background()
+
+	require.NoError(t, p.PushAudio(ctx, []byte{1}, sink))
+	asr.session.finish = func(context.Context) (string, error) {
+		return " 你好，今天 ", errors.New("finalizer reported a warning")
+	}
+	text, err := p.CommitUserTurn(ctx, sink)
+	require.ErrorContains(t, err, "finalizer reported a warning")
+	require.Equal(t, "你好，今天", text)
+	require.Equal(t, []string{"你好，今天"}, sink.fragments)
+}
+
+// TestPipelineDropsLatePartialsAfterTheFinal: a recognizer callback can arrive
+// after CommitUserTurn already reported the final line. It must not append to
+// or rewrite the transcript the turn settled on.
+func TestPipelineDropsLatePartialsAfterTheFinal(t *testing.T) {
+	asr := &fakeASRFactory{}
+	p := NewPipeline(Config{ASR: asr})
+	sink := &fragmentSink{}
+	ctx := context.Background()
+
+	require.NoError(t, p.PushAudio(ctx, []byte{1}, sink))
+	require.NoError(t, asr.session.partial("你"))
+	asr.session.finish = func(context.Context) (string, error) { return "你好", nil }
+	text, err := p.CommitUserTurn(ctx, sink)
+	require.NoError(t, err)
+	require.Equal(t, "你好", text)
+	require.Equal(t, []string{"你", "好"}, sink.fragments)
+
+	// A late extension and a late rewrite both lose to the committed final.
+	require.NoError(t, asr.session.partial("你好呀"))
+	require.NoError(t, asr.session.partial("你"))
+	require.Equal(t, []string{"你", "好"}, sink.fragments)
+	require.Empty(t, sink.replaced)
+}
+
 // TestPipelineKeepsTranscriptStatePerUtterance: the final of an utterance can
 // arrive after the next one has already started streaming. The two transcripts
 // need separate delta state, or the late final resets the new utterance's line
@@ -794,6 +837,38 @@ func TestPipelineClosesAFailedTurnOnce(t *testing.T) {
 
 	require.Equal(t, 1, session.closes, "the turn must be closed exactly once")
 }
+
+// TestPipelineRevertsAnUnsentToolCall: if the client-facing ToolCall frame
+// fails, the call was never received. It must not stay pending or remain in
+// history as an assistant tool_calls entry with no matching result.
+func TestPipelineRevertsAnUnsentToolCall(t *testing.T) {
+	llm := &fakeLLM{
+		fragments: []string{"好的。"},
+		toolCalls: []FunctionCall{{ID: "c1", Name: "book"}},
+	}
+	p := NewPipeline(Config{LLM: llm, TTS: &fakeTTS{}})
+	sink := &toolFailSink{
+		recordingSink: &recordingSink{},
+		err:           errors.New("write failed"),
+	}
+
+	err := p.Respond(context.Background(), "订会议室", sink)
+	require.ErrorContains(t, err, "write failed")
+	require.False(t, p.HasPendingToolCalls())
+	require.Equal(t, []LLMMessage{
+		{Role: "user", Text: "订会议室"},
+		{Role: "assistant", Text: "好的。"},
+	}, p.history)
+	err = p.SubmitToolResults(context.Background(), []FunctionResponse{{ID: "c1", Name: "book"}}, &recordingSink{})
+	require.ErrorIs(t, err, ErrNoPendingToolCalls)
+}
+
+type toolFailSink struct {
+	*recordingSink
+	err error
+}
+
+func (s *toolFailSink) ToolCall(context.Context, []FunctionCall) error { return s.err }
 
 // TestPipelineReportsPendingToolCalls: the server asks before starting a turn
 // on a toolResponse, so the answer must flip exactly when the calls are opened

@@ -1333,6 +1333,101 @@ func TestServerIgnoresAToolResponseWithNoPendingCall(t *testing.T) {
 	}
 }
 
+// pendingToolEngine still reports a pending tool call while its response turn
+// waits, so a duplicate response frame arrives during the window before the
+// first turn consumes the pending calls.
+type pendingToolEngine struct {
+	mu      sync.Mutex
+	pending bool
+	calls   int
+	started chan struct{}
+	release chan struct{}
+}
+
+func (e *pendingToolEngine) PushAudio(context.Context, []byte, Sink) error { return nil }
+func (e *pendingToolEngine) CommitUserTurn(context.Context, Sink) (string, error) {
+	return "", nil
+}
+func (e *pendingToolEngine) Respond(context.Context, string, Sink) error { return nil }
+func (e *pendingToolEngine) SubmitToolResults(ctx context.Context, _ []FunctionResponse, sink Sink) error {
+	e.mu.Lock()
+	e.calls++
+	e.mu.Unlock()
+	close(e.started)
+	select {
+	case <-e.release:
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	e.mu.Lock()
+	e.pending = false
+	e.mu.Unlock()
+	return sink.TurnComplete(ctx)
+}
+func (e *pendingToolEngine) HasPendingToolCalls() bool {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.pending
+}
+func (e *pendingToolEngine) UpdateTools(context.Context, []Tool) error { return nil }
+func (e *pendingToolEngine) Close() error                              { return nil }
+func (e *pendingToolEngine) callCount() int {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.calls
+}
+
+// TestServerIgnoresADuplicateToolResponse: a second toolResponse arriving
+// before the first turn has consumed the pending calls must be dropped instead
+// of cancelling the valid reply.
+func TestServerIgnoresADuplicateToolResponse(t *testing.T) {
+	engine := &pendingToolEngine{
+		pending: true,
+		started: make(chan struct{}),
+		release: make(chan struct{}),
+	}
+	srv := &Server{
+		Logger:          slog.New(slog.NewTextHandler(io.Discard, nil)),
+		DisableEndpoint: true,
+		Engine:          func(context.Context, *Setup) (Engine, error) { return engine, nil },
+	}
+	ts := httptest.NewServer(srv)
+	t.Cleanup(ts.Close)
+	c := dial(t, ts, "", nil)
+	setupSession(t, c)
+
+	for i := 0; i < 2; i++ {
+		require.NoError(t, c.WriteJSON(ClientEvent{ToolResponse: &ToolResponse{
+			FunctionResponses: []FunctionResponse{{ID: "c1", Name: "book"}},
+		}}))
+		if i == 0 {
+			select {
+			case <-engine.started:
+			case <-time.After(2 * time.Second):
+				t.Fatal("the tool response turn never started")
+			}
+		}
+	}
+	// Give the reader time to process the duplicate while the first is open.
+	time.Sleep(200 * time.Millisecond)
+	close(engine.release)
+
+	require.NoError(t, c.SetReadDeadline(time.Now().Add(2*time.Second)))
+	for {
+		ev := readEvent(t, c)
+		sc := ev.ServerContent
+		if sc == nil {
+			continue
+		}
+		require.False(t, sc.Interrupted, "a duplicate tool response cancelled the reply")
+		if sc.TurnComplete {
+			break
+		}
+	}
+	require.Equal(t, 1, engine.callCount(), "the duplicate response must not start a second turn")
+	require.False(t, engine.HasPendingToolCalls())
+}
+
 // TestNewHandleIsURLSafeAndUnique: the handle travels in JSON as a tool-call
 // label; two calls in one session must not share one.
 func TestNewHandleIsURLSafeAndUnique(t *testing.T) {

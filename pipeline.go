@@ -37,6 +37,12 @@ type Pipeline struct {
 type asrTurn struct {
 	handle ASRSessionHandle
 	spoken string
+	// reportMu serializes transcript reports for this utterance and fences a
+	// late partial off once the final line has been committed. Without it a
+	// partial callback arriving after the final could replace the committed
+	// line on the client or interleave an older delta behind the final.
+	reportMu  sync.Mutex
+	finalized bool
 	// done is closed when the turn is committed, dropped, or the pipeline
 	// closes, so the end-of-utterance watcher stops before it can report a
 	// signal for a turn that is already over.
@@ -132,16 +138,18 @@ func (p *Pipeline) CommitUserTurn(ctx context.Context, sink Sink) (string, error
 	defer turn.finish()
 	defer func() { _ = turn.handle.Close() }()
 
-	text, err := turn.handle.Finish(ctx)
+	text, finishErr := turn.handle.Finish(ctx)
 	text = strings.TrimSpace(text)
-	if err != nil && text == "" {
+	if finishErr != nil && text == "" {
 		// The finalizer failed or ran out of time. What the caller already
 		// heard is the best transcript available; answering it beats dropping
 		// the turn as if nothing was said.
 		if previous := p.spokenOf(turn); previous != "" {
+			p.sealTranscript(turn)
 			return previous, nil
 		}
-		return "", err
+		p.sealTranscript(turn)
+		return "", finishErr
 	}
 	// A recognizer's final pass may drop a leading fragment it already showed
 	// as a partial (Volcengine does this when the utterance opens hot). The
@@ -151,13 +159,27 @@ func (p *Pipeline) CommitUserTurn(ctx context.Context, sink Sink) (string, error
 	if text == "" || (previous != "" && strings.HasSuffix(previous, text) && len(text) < len(previous)) {
 		text = previous
 	}
+	var reportErr error
 	if text != "" {
-		if err := p.reportTranscript(ctx, turn, sink, text); err != nil {
-			// The final text is recognized even if the client-facing report could
-			// not be delivered (usually the finalize deadline expired). Returning
-			// it still lets the caller answer the turn the caller actually spoke.
-			return text, err
+		reportErr = p.reportFinalTranscript(ctx, turn, sink, text)
+	} else {
+		p.sealTranscript(turn)
+	}
+	if reportErr != nil {
+		// The final text is recognized even if the client-facing report could
+		// not be delivered (usually the finalize deadline expired). Returning
+		// it still lets the caller answer the turn the caller actually spoke.
+		wrapped := reportErr
+		if finishErr != nil {
+			wrapped = errors.Join(finishErr, reportErr)
 		}
+		return text, wrapped
+	}
+	// A recognizer that produced a final line but still reported an error has
+	// not completed cleanly: surface that to the caller instead of silently
+	// discarding it once the text is non-empty.
+	if finishErr != nil {
+		return text, finishErr
 	}
 	return text, nil
 }
@@ -198,6 +220,35 @@ func (p *Pipeline) watchUtteranceEnd(ctx context.Context, turn *asrTurn, ended <
 // seen. Recognition text can be rewritten in the middle, not just extended; in
 // that case the whole line is resent and the client's own accumulator wins.
 func (p *Pipeline) reportTranscript(ctx context.Context, turn *asrTurn, sink Sink, text string) error {
+	turn.reportMu.Lock()
+	defer turn.reportMu.Unlock()
+	if turn.finalized {
+		return nil
+	}
+	return p.reportTranscriptLocked(ctx, turn, sink, text)
+}
+
+// reportFinalTranscript reports the final line and fences every later partial
+// callback for this utterance. The fence is set under the same lock that
+// serializes reports, so a partial already in flight either finishes before the
+// final or is dropped after it.
+func (p *Pipeline) reportFinalTranscript(ctx context.Context, turn *asrTurn, sink Sink, text string) error {
+	turn.reportMu.Lock()
+	defer turn.reportMu.Unlock()
+	if turn.finalized {
+		return nil
+	}
+	turn.finalized = true
+	return p.reportTranscriptLocked(ctx, turn, sink, text)
+}
+
+func (p *Pipeline) sealTranscript(turn *asrTurn) {
+	turn.reportMu.Lock()
+	turn.finalized = true
+	turn.reportMu.Unlock()
+}
+
+func (p *Pipeline) reportTranscriptLocked(ctx context.Context, turn *asrTurn, sink Sink, text string) error {
 	p.asrMu.Lock()
 	previous := turn.spoken
 	if strings.HasPrefix(text, previous) {
@@ -484,7 +535,16 @@ func (p *Pipeline) generate(ctx context.Context, req LLMRequest, sink Sink) erro
 	p.mu.Unlock()
 
 	if len(res.ToolCalls) > 0 {
-		return sink.ToolCall(ctx, res.ToolCalls)
+		if err := sink.ToolCall(ctx, res.ToolCalls); err != nil {
+			// The client never received the call, so leaving it pending would
+			// make the next request wait for a result that cannot arrive, and
+			// leaving the assistant's tool_calls in history without results
+			// makes every later request malformed. Keep any text already
+			// spoken, drop the unsent calls.
+			p.discardAssistantToolCalls(res.ToolCalls)
+			return err
+		}
+		return nil
 	}
 	if err := sink.Usage(ctx, res.Usage); err != nil {
 		return err
@@ -502,6 +562,35 @@ func (p *Pipeline) recordAssistant(text string, calls []FunctionCall) {
 	p.mu.Lock()
 	p.history = append(p.history, LLMMessage{Role: "assistant", Text: text, ToolCalls: calls})
 	p.mu.Unlock()
+}
+
+// discardAssistantToolCalls rolls back the pending calls and the tool_calls
+// recorded for them when the client-facing ToolCall frame could not be sent.
+func (p *Pipeline) discardAssistantToolCalls(calls []FunctionCall) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.pending = nil
+	if n := len(p.history); n > 0 {
+		last := &p.history[n-1]
+		if last.Role == "assistant" && sameToolCalls(last.ToolCalls, calls) {
+			last.ToolCalls = nil
+			if last.Text == "" {
+				p.history = p.history[:n-1]
+			}
+		}
+	}
+}
+
+func sameToolCalls(a, b []FunctionCall) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i].ID != b[i].ID || a[i].Name != b[i].Name {
+			return false
+		}
+	}
+	return true
 }
 
 // sentenceBuffer turns a token stream into clauses that are worth a TTS call.

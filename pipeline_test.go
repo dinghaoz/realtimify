@@ -35,6 +35,25 @@ func TestSentenceBufferLongRun(t *testing.T) {
 	}
 }
 
+func TestSentenceBufferBreaksEnglishAtWordBoundary(t *testing.T) {
+	// A long English clause without punctuation must be split between words,
+	// not inside one: a vendor TTS given the tail "ut" reads the letters
+	// separately from the word they belonged to.
+	var b sentenceBuffer
+	got := b.push("Please recommend a good running route for this weekend.", 20)
+	require.Equal(t, []string{"Please recommend a", "good running route", "for this weekend."}, got)
+	require.Empty(t, b.flush())
+
+	// The same holds when the tokens arrive one fragment at a time.
+	var streamed sentenceBuffer
+	var clauses []string
+	for _, fragment := range []string{"Please reco", "mmend a good run", "ning route for ", "this weekend."} {
+		clauses = append(clauses, streamed.push(fragment, 20)...)
+	}
+	require.Empty(t, streamed.flush())
+	require.Equal(t, "Please recommend a good running route for this weekend.", strings.Join(clauses, " "))
+}
+
 func TestPipelineRespondStreamsClauseByClause(t *testing.T) {
 	llm := &fakeLLM{fragments: []string{"第一句话。", "第二句", "话！"}}
 	var spoken []string

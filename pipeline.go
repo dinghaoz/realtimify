@@ -8,6 +8,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 	"unicode/utf8"
 )
 
@@ -632,6 +633,7 @@ func (b *sentenceBuffer) flush() string {
 func clauseEnd(text string, maxRunes int) int {
 	runes := 0
 	lastSoft := 0
+	lastSpace := 0
 	for i, r := range text {
 		runes++
 		end := i + utf8.RuneLen(r)
@@ -644,9 +646,15 @@ func clauseEnd(text string, maxRunes int) int {
 			}
 			lastSoft = end
 		}
+		if unicode.IsSpace(r) && r != '\n' {
+			lastSpace = end
+		}
 		if runes >= maxRunes {
-			if lastSoft > 0 {
+			if lastSoft > lastSpace {
 				return lastSoft
+			}
+			if lastSpace > 0 {
+				return lastSpace
 			}
 			return end
 		}

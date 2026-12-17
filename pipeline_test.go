@@ -41,7 +41,7 @@ func TestSentenceBufferBreaksEnglishAtWordBoundary(t *testing.T) {
 	// separately from the word they belonged to.
 	var b sentenceBuffer
 	got := b.push("Please recommend a good running route for this weekend.", 20)
-	require.Equal(t, []string{"Please recommend a", "good running route", "for this weekend."}, got)
+	require.Equal(t, []string{"Please recommend a ", "good running route ", "for this weekend."}, got)
 	require.Empty(t, b.flush())
 
 	// The same holds when the tokens arrive one fragment at a time.
@@ -51,7 +51,37 @@ func TestSentenceBufferBreaksEnglishAtWordBoundary(t *testing.T) {
 		clauses = append(clauses, streamed.push(fragment, 20)...)
 	}
 	require.Empty(t, streamed.flush())
-	require.Equal(t, "Please recommend a good running route for this weekend.", strings.Join(clauses, " "))
+	require.Equal(t, "Please recommend a good running route for this weekend.", strings.Join(clauses, ""))
+}
+
+func TestPipelineAssistantTranscriptionPreservesClauseSpacing(t *testing.T) {
+	reply := "Got that, 3000 RMB a month. And is this a full-time, part-time, internship, or contract role? I have all the details ready: you're hiring for a full-time, onsite product operation role in New York, requiring data analysis skills, with a salary of 3000 CNY per month. Does that look good to post?"
+	fragments := []string{
+		"Got that, ", "3000 RMB a month", ". And is this ",
+		"a full-", "time, part-time, ", "internship, or contract role? ",
+		"I have all the details ready: you're hiring for a full-time, ",
+		"onsite product operation role in New York, requiring data ",
+		"analysis skills, with a salary of 3000 CNY per month. ",
+		"Does that look good to post?",
+	}
+	require.Equal(t, reply, strings.Join(fragments, ""))
+	var spoken []string
+	tts := &fakeTTS{onSpeak: func(text string) { spoken = append(spoken, text) }}
+	p := NewPipeline(Config{LLM: &fakeLLM{fragments: fragments}, TTS: tts, MaxClauseRunes: 20})
+	sink := &recordingSink{}
+
+	require.NoError(t, p.Respond(context.Background(), "hello", sink))
+
+	// The caption stream is what the client concatenates, so it must match the
+	// reply exactly: spaces after punctuation and between the words a max-rune
+	// split separated.
+	require.Equal(t, reply, strings.Join(sink.assistantText, ""))
+	// TTS still receives trimmed clauses, never whitespace-only fragments.
+	require.NotEmpty(t, spoken)
+	for _, clause := range spoken {
+		require.NotEmpty(t, clause)
+		require.Equal(t, strings.TrimSpace(clause), clause)
+	}
 }
 
 func TestPipelineRespondStreamsClauseByClause(t *testing.T) {

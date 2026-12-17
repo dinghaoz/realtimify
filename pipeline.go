@@ -475,24 +475,28 @@ func (p *Pipeline) generate(ctx context.Context, req LLMRequest, sink Sink) erro
 	var spoken strings.Builder
 
 	speak := func(clause string) error {
-		clause = strings.TrimSpace(clause)
 		if clause == "" {
 			return nil
 		}
+		// Keep the original whitespace in the caption stream: clauses are cut
+		// between words and after punctuation, and trimming each one before
+		// emitting it would concatenate them without the spaces ("NewYork",
+		// "month.And"). Only the vendor TTS call gets the trimmed text.
 		if err := sink.AssistantTranscription(ctx, clause); err != nil {
 			return err
 		}
 		spoken.WriteString(clause)
-		if p.cfg.TTS == nil {
+		text := strings.TrimSpace(clause)
+		if text == "" || p.cfg.TTS == nil {
 			return nil
 		}
 		started := time.Now()
 		var bytes int
-		err := p.cfg.TTS.Speak(ctx, clause, p.cfg.TTSOptions, func(pcm []byte) error {
+		err := p.cfg.TTS.Speak(ctx, text, p.cfg.TTSOptions, func(pcm []byte) error {
 			bytes += len(pcm)
 			return sink.Audio(ctx, pcm)
 		})
-		tracef("speak %q bytes=%d err=%v in %s", clause, bytes, err, time.Since(started).Round(time.Millisecond))
+		tracef("speak %q bytes=%d err=%v in %s", text, bytes, err, time.Since(started).Round(time.Millisecond))
 		return err
 	}
 
@@ -615,7 +619,7 @@ func (b *sentenceBuffer) push(fragment string, maxRunes int) []string {
 		if cut <= 0 {
 			return out
 		}
-		out = append(out, strings.TrimSpace(text[:cut]))
+		out = append(out, text[:cut])
 		b.b.Reset()
 		b.b.WriteString(text[cut:])
 	}
@@ -623,7 +627,7 @@ func (b *sentenceBuffer) push(fragment string, maxRunes int) []string {
 
 // flush returns whatever is left.
 func (b *sentenceBuffer) flush() string {
-	rest := strings.TrimSpace(b.b.String())
+	rest := b.b.String()
 	b.b.Reset()
 	return rest
 }

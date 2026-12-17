@@ -54,6 +54,20 @@ func TestSentenceBufferBreaksEnglishAtWordBoundary(t *testing.T) {
 	require.Equal(t, "Please recommend a good running route for this weekend.", strings.Join(clauses, ""))
 }
 
+func TestSentenceBufferMergesShortSoftClauses(t *testing.T) {
+	// A short comma clause must wait for the next boundary instead of paying a
+	// separate TTS request.
+	var b sentenceBuffer
+	got := b.push("Got that, 3000 RMB a month.", 40)
+	require.Equal(t, []string{"Got that, 3000 RMB a month."}, got)
+	require.Empty(t, b.flush())
+
+	// Once a soft clause is long enough it still cuts at the comma.
+	got = b.push("This is a long enough clause, and here is more.", 80)
+	require.Equal(t, []string{"This is a long enough clause,", " and here is more."}, got)
+	require.Empty(t, b.flush())
+}
+
 func TestPipelineAssistantTranscriptionPreservesClauseSpacing(t *testing.T) {
 	reply := "Got that, 3000 RMB a month. And is this a full-time, part-time, internship, or contract role? I have all the details ready: you're hiring for a full-time, onsite product operation role in New York, requiring data analysis skills, with a salary of 3000 CNY per month. Does that look good to post?"
 	fragments := []string{
@@ -142,6 +156,59 @@ func TestPipelineBargeInStopsAudio(t *testing.T) {
 	err := p.Respond(ctx, "你好", sink)
 	require.ErrorIs(t, err, context.Canceled)
 	require.Len(t, sink.audio, 1, "no audio may follow the interruption")
+}
+
+func TestPipelineStopsWhenTheSpeechWorkerFails(t *testing.T) {
+	tts := &fakeTTS{err: errors.New("tts down")}
+	llm := &fakeLLM{fragments: []string{"第一句话。", "第二句话。"}}
+	p := NewPipeline(Config{LLM: llm, TTS: tts})
+	sink := &recordingSink{}
+
+	err := p.Respond(context.Background(), "你好", sink)
+	require.ErrorContains(t, err, "tts down")
+	require.Equal(t, []string{"第一句话。"}, sink.assistantText)
+	require.Empty(t, sink.audio)
+	require.Equal(t, []LLMMessage{
+		{Role: "user", Text: "你好"},
+		{Role: "assistant", Text: "第一句话。"},
+	}, p.history)
+}
+
+// TestPipelineStreamsLLMWhileTTSIsBusy: a blocked TTS call must not stop the
+// LLM stream from finishing; otherwise every clause waits for the previous
+// one's synthesis before the next one even exists.
+func TestPipelineStreamsLLMWhileTTSIsBusy(t *testing.T) {
+	started := make(chan string, 2)
+	release := make(chan struct{})
+	tts := &fakeTTS{onSpeak: func(text string) {
+		started <- text
+		if text == "第一句话。" {
+			<-release
+		}
+	}}
+	llm := &signallingLLM{
+		fragments: []string{"第一句话。", "第二句话。"},
+		streamed:  make(chan struct{}),
+	}
+	p := NewPipeline(Config{LLM: llm, TTS: tts})
+	sink := &recordingSink{}
+	done := make(chan error, 1)
+	go func() { done <- p.Respond(context.Background(), "你好", sink) }()
+
+	select {
+	case <-llm.streamed:
+	case <-time.After(time.Second):
+		t.Fatal("LLM stream waited for the busy TTS worker")
+	}
+	select {
+	case first := <-started:
+		require.Equal(t, "第一句话。", first)
+	case <-time.After(time.Second):
+		t.Fatal("TTS never started")
+	}
+	close(release)
+	require.NoError(t, <-done)
+	require.Equal(t, []string{"第一句话。", "第二句话。"}, sink.assistantText)
 }
 
 func TestPipelineTranscriptionDeltas(t *testing.T) {
@@ -525,26 +592,27 @@ func (l *interruptibleLLM) Stream(ctx context.Context, req LLMRequest, onText fu
 // the caller hears the sentence it just interrupted, and its own answer comes
 // a minute later.
 func TestPipelineRecordsABargedInTurn(t *testing.T) {
-	llm := &interruptibleLLM{block: true, first: "北京的冬天很冷，", spoken: make(chan struct{}), next: []string{"今天是星期三。"}}
+	const firstClause = "北京的冬天很冷，记得多穿点衣服，"
+	llm := &interruptibleLLM{block: true, first: firstClause, spoken: make(chan struct{}), next: []string{"今天是星期三。"}}
 	p := NewPipeline(Config{LLM: llm})
 	sink := &recordingSink{}
 
 	ctx, cancel := context.WithCancel(context.Background())
-	go func() {
-		<-llm.spoken
-		cancel()
-	}()
+	defer cancel()
+	// Cancel once the caller has actually received the first clause; cutting
+	// before synthesis starts would mean nothing was spoken to record.
+	sink.onAssistant = cancel
 	require.ErrorIs(t, p.Respond(ctx, "介绍一下北京的冬天", sink), context.Canceled)
-	require.Equal(t, []string{"北京的冬天很冷，"}, sink.assistantText)
+	require.Equal(t, []string{firstClause}, sink.assistantText)
 
 	require.Len(t, p.history, 2, "the interrupted reply stays in the conversation")
-	require.Equal(t, LLMMessage{Role: "assistant", Text: "北京的冬天很冷，"}, p.history[1])
+	require.Equal(t, LLMMessage{Role: "assistant", Text: firstClause}, p.history[1])
 
 	llm.block = false
 	require.NoError(t, p.Respond(context.Background(), "今天星期几？", sink))
 	require.Equal(t, []LLMMessage{
 		{Role: "user", Text: "介绍一下北京的冬天"},
-		{Role: "assistant", Text: "北京的冬天很冷，"},
+		{Role: "assistant", Text: firstClause},
 	}, llm.lastReq.History, "the model must see that the previous question was answered")
 	require.Equal(t, "今天星期几？", llm.lastReq.Prompt)
 }
@@ -1142,6 +1210,7 @@ type recordingSink struct {
 	usageFrames   []UsageMetadata
 	turnComplete  bool
 	onAudio       func()
+	onAssistant   func()
 	// utteranceEnded receives one value per end-of-utterance report from the
 	// recognizer. A nil channel means reports are ignored, which is also what a
 	// sink that does not implement UtteranceEndSink does.
@@ -1155,6 +1224,9 @@ func (r *recordingSink) UserTranscription(_ context.Context, text string, _ bool
 
 func (r *recordingSink) AssistantTranscription(_ context.Context, text string) error {
 	r.assistantText = append(r.assistantText, text)
+	if r.onAssistant != nil {
+		r.onAssistant()
+	}
 	return nil
 }
 
@@ -1192,6 +1264,24 @@ func (r *recordingSink) UserUtteranceEnded(context.Context) error {
 		}
 	}
 	return nil
+}
+
+type signallingLLM struct {
+	fragments []string
+	streamed  chan struct{}
+}
+
+func (l *signallingLLM) Stream(_ context.Context, _ LLMRequest, onText func(string) error) (LLMResult, error) {
+	for _, fragment := range l.fragments {
+		if err := onText(fragment); err != nil {
+			return LLMResult{}, err
+		}
+	}
+	close(l.streamed)
+	return LLMResult{
+		Text:  strings.Join(l.fragments, ""),
+		Usage: UsageMetadata{TotalTokenCount: 1},
+	}, nil
 }
 
 type fakeLLM struct {

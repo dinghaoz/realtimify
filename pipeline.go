@@ -500,14 +500,77 @@ func (p *Pipeline) generate(ctx context.Context, req LLMRequest, sink Sink) erro
 		return err
 	}
 
-	res, err := p.cfg.LLM.Stream(ctx, req, func(fragment string) error {
+	// Synthesis runs on its own worker so a slow TTS call does not stop the LLM
+	// stream from producing the next clause. Clauses queue in order and the
+	// worker emits transcription + audio one at a time, preserving the old
+	// event ordering. The queue is bounded so a long reply cannot buffer an
+	// unbounded amount of audio ahead of playback.
+	const speechQueueSize = 16
+	streamCtx, cancelStream := context.WithCancel(ctx)
+	defer cancelStream()
+	clauses := make(chan string, speechQueueSize)
+	workerDone := make(chan struct{})
+	var workerErr error
+	go func() {
+		defer close(workerDone)
+		for {
+			if err := ctx.Err(); err != nil {
+				workerErr = err
+				return
+			}
+			select {
+			case <-ctx.Done():
+				workerErr = ctx.Err()
+				return
+			case clause, ok := <-clauses:
+				if !ok {
+					return
+				}
+				if err := ctx.Err(); err != nil {
+					workerErr = err
+					return
+				}
+				if err := speak(clause); err != nil {
+					workerErr = err
+					cancelStream()
+					return
+				}
+			}
+		}
+	}()
+	enqueue := func(clause string) error {
+		select {
+		case clauses <- clause:
+			return nil
+		case <-workerDone:
+			if workerErr != nil {
+				return workerErr
+			}
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			return errors.New("realtimify: speech worker stopped before the reply ended")
+		}
+	}
+
+	res, err := p.cfg.LLM.Stream(streamCtx, req, func(fragment string) error {
 		for _, clause := range buffered.push(fragment, p.cfg.MaxClauseRunes) {
-			if err := speak(clause); err != nil {
+			if err := enqueue(clause); err != nil {
 				return err
 			}
 		}
 		return nil
 	})
+	if err == nil {
+		if rest := buffered.flush(); rest != "" {
+			err = enqueue(rest)
+		}
+	}
+	close(clauses)
+	<-workerDone
+	if workerErr != nil {
+		err = workerErr
+	}
 	if err != nil {
 		// Whatever reached the caller is part of the conversation, even when
 		// the vendor failed mid-turn. Dropping it leaves two user messages in a
@@ -517,15 +580,6 @@ func (p *Pipeline) generate(ctx context.Context, req LLMRequest, sink Sink) erro
 			return ctx.Err()
 		}
 		return err
-	}
-	if rest := buffered.flush(); rest != "" {
-		if err := speak(rest); err != nil {
-			p.recordAssistant(spoken.String(), nil)
-			if ctx.Err() != nil {
-				return ctx.Err()
-			}
-			return err
-		}
 	}
 
 	// Record the assistant's words as history. With tool calls the text is
@@ -609,6 +663,11 @@ var hardStops = map[rune]bool{
 
 var softStops = map[rune]bool{'，': true, ',': true, '、': true, '：': true, ':': true}
 
+// minSoftClauseRunes keeps a comma/colon from creating a very short TTS call
+// ("Got that,") whose synthesis latency can leave an audible gap before the
+// next clause. Hard sentence stops still cut immediately.
+const minSoftClauseRunes = 16
+
 // push appends a fragment and returns every clause completed by it.
 func (b *sentenceBuffer) push(fragment string, maxRunes int) []string {
 	b.b.WriteString(fragment)
@@ -645,7 +704,7 @@ func clauseEnd(text string, maxRunes int) int {
 			return end
 		}
 		if softStops[r] {
-			if runes >= 8 {
+			if runes >= minSoftClauseRunes {
 				return end
 			}
 			lastSoft = end

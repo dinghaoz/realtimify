@@ -49,7 +49,7 @@ type BytePlusTTS struct {
 	// speed: 100 is 2x, -50 is 0.5x. Zero keeps the vendor default; a session's
 	// TTSOptions.SpeechRate overrides it.
 	SpeechRate int
-	HTTP  *http.Client
+	HTTP       *http.Client
 }
 
 // Speak implements TTS. Voice, language and model come from opts and fall back

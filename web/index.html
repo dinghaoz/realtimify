@@ -567,7 +567,7 @@
         }
         const sc = msg.serverContent;
         if (sc) {
-          clearTimeout(waitTimer);
+          clearReplyWait();
           if (sc.inputTranscription && sc.inputTranscription.text) {
             if (sc.inputTranscription.replace) showTranscript('user', sc.inputTranscription.text);
             else appendTranscript('user', sc.inputTranscription.text);
@@ -591,7 +591,7 @@
           if (sc.turnComplete) {
             replyPending = false;
             endTranscript('assistant');
-            clearTimeout(waitTimer);
+            clearReplyWait();
             if (inCall) setStatus('正在听…', 'live');
           }
           return;
@@ -681,10 +681,19 @@
     return btoa(bin);
   }
 
+  function clearReplyWait() {
+    if (waitTimer) { clearTimeout(waitTimer); waitTimer = 0; }
+  }
+
   function armWait() {
-    clearTimeout(waitTimer);
+    clearReplyWait();
     waitTimer = setTimeout(() => {
-      if (!inCall) return;
+      waitTimer = 0;
+      // Only the turn that is still waiting for its answer can time out. Once
+      // the reply started (modelTurn/interrupted) or the caller opened a new
+      // turn, a late callback must not overwrite the live status.
+      if (!inCall || !replyPending) return;
+      replyPending = false;
       dbg('no reply within 10 s; back to listening');
       setStatus('正在听…', 'live');
     }, 10000);
@@ -707,6 +716,7 @@
     if (turnOpen) return;
     turnOpen = true;
     replyPending = false;
+    clearReplyWait();
     voicedFrames = 0; dipFrames = 0; silentFrames = 0; loudFrames = 0;
     bubbles.user = null;           // a new utterance gets its own bubble
     // A new utterance always starts a fresh reply bubble, including one that
@@ -888,6 +898,10 @@
   }
   function stopMic() {
     turnOpen = false;
+    // Hanging up (or a dropped socket) ends any pending reply wait: the old
+    // timer must not fire into a later call and overwrite its status.
+    replyPending = false;
+    clearReplyWait();
     if (processor) { processor.disconnect(); processor.onaudioprocess = null; processor = null; }
     if (micStream) { micStream.getTracks().forEach(t => t.stop()); micStream = null; }
     pending = []; frameScratch = []; frameBuf = []; preBuf = [];

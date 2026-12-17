@@ -16,3 +16,7 @@ jobs:
       - run: gofmt -l . | tee /tmp/fmt && test ! -s /tmp/fmt
       - run: go vet ./...
       - run: go test -race ./...
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - run: node --test web/reply_wait_test.mjs

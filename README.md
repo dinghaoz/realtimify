@@ -287,7 +287,16 @@ BYTEPLUS_API_KEY=... go test -tags livee2e -run LiveBytePlusEnds -v -timeout 2m
 ```
 
 The page has its own voice activity rules (JavaScript, `web/index.html`), so the
-Go tests cannot see it. `web/e2e/barge_check.py` drives the real page in
+Go tests cannot see it. The reply-wait lifecycle (the 10 s no-reply timeout,
+reply start, and hang-up cleanup) is covered without credentials by
+`web/reply_wait_test.mjs`, which runs the inline script in Node with a stub
+DOM/WebSocket/AudioContext:
+
+```bash
+node --test web/reply_wait_test.mjs
+```
+
+`web/e2e/barge_check.py` drives the real page in
 Chromium with a fake microphone: the assistant is answering when the caller
 talks over it, and the transcript must contain the interrupting sentence from
 its first syllable — the regression that turned "巴菲特家族是干什么的？" into

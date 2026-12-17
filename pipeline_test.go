@@ -160,7 +160,9 @@ func TestPipelineBargeInStopsAudio(t *testing.T) {
 
 func TestPipelineStopsWhenTheSpeechWorkerFails(t *testing.T) {
 	tts := &fakeTTS{err: errors.New("tts down")}
-	llm := &fakeLLM{fragments: []string{"第一句话。", "第二句话。"}}
+	// The model keeps streaming until the worker cancels it, so the second
+	// clause is never transcribed.
+	llm := &interruptibleLLM{block: true, first: "第一句话。", spoken: make(chan struct{}), next: []string{"第二句话。"}}
 	p := NewPipeline(Config{LLM: llm, TTS: tts})
 	sink := &recordingSink{}
 

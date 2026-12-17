@@ -474,7 +474,13 @@ func (p *Pipeline) generate(ctx context.Context, req LLMRequest, sink Sink) erro
 	var buffered sentenceBuffer
 	var spoken strings.Builder
 
-	speak := func(clause string) error {
+	// Captions are emitted as soon as the clause is cut, while audio synthesis
+	// runs on a bounded worker queue. That lets the LLM stream keep producing
+	// the next clause while the vendor is still processing the previous one.
+	// A mutex serializes the sink calls because the callback and the worker
+	// now both write to the same sink.
+	var sinkMu sync.Mutex
+	transcribe := func(clause string) error {
 		if clause == "" {
 			return nil
 		}
@@ -482,29 +488,16 @@ func (p *Pipeline) generate(ctx context.Context, req LLMRequest, sink Sink) erro
 		// between words and after punctuation, and trimming each one before
 		// emitting it would concatenate them without the spaces ("NewYork",
 		// "month.And"). Only the vendor TTS call gets the trimmed text.
-		if err := sink.AssistantTranscription(ctx, clause); err != nil {
+		sinkMu.Lock()
+		err := sink.AssistantTranscription(ctx, clause)
+		sinkMu.Unlock()
+		if err != nil {
 			return err
 		}
 		spoken.WriteString(clause)
-		text := strings.TrimSpace(clause)
-		if text == "" || p.cfg.TTS == nil {
-			return nil
-		}
-		started := time.Now()
-		var bytes int
-		err := p.cfg.TTS.Speak(ctx, text, p.cfg.TTSOptions, func(pcm []byte) error {
-			bytes += len(pcm)
-			return sink.Audio(ctx, pcm)
-		})
-		tracef("speak %q bytes=%d err=%v in %s", text, bytes, err, time.Since(started).Round(time.Millisecond))
-		return err
+		return nil
 	}
 
-	// Synthesis runs on its own worker so a slow TTS call does not stop the LLM
-	// stream from producing the next clause. Clauses queue in order and the
-	// worker emits transcription + audio one at a time, preserving the old
-	// event ordering. The queue is bounded so a long reply cannot buffer an
-	// unbounded amount of audio ahead of playback.
 	const speechQueueSize = 16
 	streamCtx, cancelStream := context.WithCancel(ctx)
 	defer cancelStream()
@@ -522,7 +515,7 @@ func (p *Pipeline) generate(ctx context.Context, req LLMRequest, sink Sink) erro
 			case <-ctx.Done():
 				workerErr = ctx.Err()
 				return
-			case clause, ok := <-clauses:
+			case text, ok := <-clauses:
 				if !ok {
 					return
 				}
@@ -530,7 +523,17 @@ func (p *Pipeline) generate(ctx context.Context, req LLMRequest, sink Sink) erro
 					workerErr = err
 					return
 				}
-				if err := speak(clause); err != nil {
+				started := time.Now()
+				var bytes int
+				err := p.cfg.TTS.Speak(ctx, text, p.cfg.TTSOptions, func(pcm []byte) error {
+					bytes += len(pcm)
+					sinkMu.Lock()
+					err := sink.Audio(ctx, pcm)
+					sinkMu.Unlock()
+					return err
+				})
+				tracef("speak %q bytes=%d err=%v in %s", text, bytes, err, time.Since(started).Round(time.Millisecond))
+				if err != nil {
 					workerErr = err
 					cancelStream()
 					return
@@ -538,9 +541,9 @@ func (p *Pipeline) generate(ctx context.Context, req LLMRequest, sink Sink) erro
 			}
 		}
 	}()
-	enqueue := func(clause string) error {
+	enqueue := func(text string) error {
 		select {
-		case clauses <- clause:
+		case clauses <- text:
 			return nil
 		case <-workerDone:
 			if workerErr != nil {
@@ -552,10 +555,23 @@ func (p *Pipeline) generate(ctx context.Context, req LLMRequest, sink Sink) erro
 			return errors.New("realtimify: speech worker stopped before the reply ended")
 		}
 	}
+	emit := func(clause string) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if err := transcribe(clause); err != nil {
+			return err
+		}
+		text := strings.TrimSpace(clause)
+		if text == "" || p.cfg.TTS == nil {
+			return nil
+		}
+		return enqueue(text)
+	}
 
 	res, err := p.cfg.LLM.Stream(streamCtx, req, func(fragment string) error {
 		for _, clause := range buffered.push(fragment, p.cfg.MaxClauseRunes) {
-			if err := enqueue(clause); err != nil {
+			if err := emit(clause); err != nil {
 				return err
 			}
 		}
@@ -563,7 +579,7 @@ func (p *Pipeline) generate(ctx context.Context, req LLMRequest, sink Sink) erro
 	})
 	if err == nil {
 		if rest := buffered.flush(); rest != "" {
-			err = enqueue(rest)
+			err = emit(rest)
 		}
 	}
 	close(clauses)

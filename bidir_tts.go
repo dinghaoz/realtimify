@@ -165,7 +165,14 @@ func openBidirSession(ctx context.Context, st *bidirConnState, cfg bidirTTSConfi
 		"audio_params": audioParams,
 	}
 	if language != "" {
-		reqParams["additions"] = map[string]any{"explicit_language": bidirExplicitLanguage(language)}
+		// The vendor's req_params.additions field is a JSON-encoded string, not a
+		// nested object; sending an object fails StartSession with error 55000000
+		// and the call goes silent.
+		additions, err := json.Marshal(map[string]any{"explicit_language": bidirExplicitLanguage(language)})
+		if err != nil {
+			return nil, err
+		}
+		reqParams["additions"] = string(additions)
 	}
 	if model != "" {
 		reqParams["model"] = model

@@ -472,7 +472,7 @@ func TestBytePlusTTSOptionOverrides(t *testing.T) {
 	_, params, _, _ := f.snapshot()
 	require.Equal(t, "call-voice", params["speaker"])
 	require.Equal(t, "m", params["model"])
-	require.Equal(t, map[string]any{"explicit_language": "zh-cn"}, params["additions"])
+	require.Equal(t, `{"explicit_language":"zh-cn"}`, params["additions"])
 	audio := params["audio_params"].(map[string]any)
 	require.Equal(t, float64(-20), audio["speech_rate"])
 
@@ -480,7 +480,7 @@ func TestBytePlusTTSOptionOverrides(t *testing.T) {
 	require.NoError(t, SpeakText(context.Background(), tts, "hi", TTSOptions{}, func([]byte) error { return nil }))
 	_, params, _, _ = f.snapshot()
 	require.Equal(t, "provider-voice", params["speaker"])
-	require.Equal(t, map[string]any{"explicit_language": "en"}, params["additions"])
+	require.Equal(t, `{"explicit_language":"en"}`, params["additions"])
 	require.NotContains(t, params, "model")
 	audio = params["audio_params"].(map[string]any)
 	require.Equal(t, float64(60), audio["speech_rate"])

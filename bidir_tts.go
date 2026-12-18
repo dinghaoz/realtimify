@@ -14,26 +14,71 @@ import (
 	"github.com/gorilla/websocket"
 )
 
-// bidirConnState owns one warm vendor WebSocket connection. Sessions run one
-// at a time per connection (the vendor protocol does not allow concurrent
-// sessions), so the mutex is held from Open until the session ends.
+// bidirConnState holds warm vendor WebSocket connections for one provider.
+// The vendor allows one synthesis session at a time per connection, not one
+// connection per provider: concurrent replies each check out their own
+// connection, and a cleanly finished session returns its connection to the
+// idle pool for the next reply. No lock is held while a session runs.
+//
+// Close only drops idle connections and advances the epoch; a session already
+// in flight is left alone, and when it ends it closes its connection instead
+// of returning it to the pool. That keeps one caller's pipeline.Close from
+// blocking on or tearing down another caller's reply when a provider is shared.
 type bidirConnState struct {
-	mu   sync.Mutex
-	conn *websocket.Conn
+	mu    sync.Mutex
+	idle  []*websocket.Conn
+	epoch uint64
 }
 
-func (c *bidirConnState) dropLocked() {
-	if c.conn != nil {
-		_ = c.conn.Close()
-		c.conn = nil
-	}
-}
+// maxIdleBidirConns bounds connections kept warm when several replies finish
+// concurrently; extra connections are closed rather than kept idle.
+const maxIdleBidirConns = 4
 
 func (c *bidirConnState) close() error {
 	c.mu.Lock()
-	defer c.mu.Unlock()
-	c.dropLocked()
+	c.epoch++
+	idle := c.idle
+	c.idle = nil
+	c.mu.Unlock()
+	for _, conn := range idle {
+		_ = conn.Close()
+	}
 	return nil
+}
+
+// checkout returns an idle connection if one is available (unless allowIdle is
+// false) or dials a fresh one, along with the pool epoch the session must
+// present when it returns the connection.
+func (c *bidirConnState) checkout(ctx context.Context, cfg bidirTTSConfig, allowIdle bool) (*websocket.Conn, uint64, error) {
+	c.mu.Lock()
+	epoch := c.epoch
+	var conn *websocket.Conn
+	if allowIdle && len(c.idle) > 0 {
+		conn = c.idle[len(c.idle)-1]
+		c.idle = c.idle[:len(c.idle)-1]
+	}
+	c.mu.Unlock()
+	if conn != nil {
+		return conn, epoch, nil
+	}
+	conn, err := dialBidirConn(ctx, cfg)
+	if err != nil {
+		return nil, 0, err
+	}
+	return conn, epoch, nil
+}
+
+// put returns a cleanly finished connection to the idle pool when the provider
+// has not been closed since the session checked it out; otherwise it closes it.
+func (c *bidirConnState) put(conn *websocket.Conn, epoch uint64) {
+	c.mu.Lock()
+	if c.epoch == epoch && len(c.idle) < maxIdleBidirConns {
+		c.idle = append(c.idle, conn)
+		c.mu.Unlock()
+		return
+	}
+	c.mu.Unlock()
+	_ = conn.Close()
 }
 
 type bidirTTSConfig struct {
@@ -51,6 +96,7 @@ type bidirTTSConfig struct {
 // fragments into sentences and keeps prosody continuous across them.
 type bidirSession struct {
 	st    *bidirConnState
+	epoch uint64
 	conn  *websocket.Conn
 	sid   string
 	onPCM func([]byte) error
@@ -125,38 +171,23 @@ func openBidirSession(ctx context.Context, st *bidirConnState, cfg bidirTTSConfi
 		reqParams["model"] = model
 	}
 
-	st.mu.Lock()
 	// A warm connection from an earlier reply may have been closed by the
 	// vendor while idle. Starting a session on it fails at the first read/write;
 	// drop it and redial once so a stale socket does not cost the caller a reply.
 	for attempt := 0; ; attempt++ {
-		conn, err := st.ensureLocked(ctx, cfg)
+		conn, epoch, err := st.checkout(ctx, cfg, attempt == 0)
 		if err != nil {
-			st.mu.Unlock()
 			return nil, err
 		}
-		sess, err := startBidirSession(ctx, st, conn, reqParams, onPCM)
+		sess, err := startBidirSession(ctx, st, epoch, conn, reqParams, onPCM)
 		if err == nil {
 			return sess, nil
 		}
-		st.dropLocked()
+		_ = conn.Close()
 		if attempt > 0 || ctx.Err() != nil {
-			st.mu.Unlock()
 			return nil, err
 		}
 	}
-}
-
-func (c *bidirConnState) ensureLocked(ctx context.Context, cfg bidirTTSConfig) (*websocket.Conn, error) {
-	if c.conn != nil {
-		return c.conn, nil
-	}
-	conn, err := dialBidirConn(ctx, cfg)
-	if err != nil {
-		return nil, err
-	}
-	c.conn = conn
-	return conn, nil
 }
 
 // dialBidirConn opens the WebSocket and performs the connection-scope
@@ -209,7 +240,7 @@ func writeBidirFrame(conn *websocket.Conn, frame []byte) error {
 	return err
 }
 
-func startBidirSession(ctx context.Context, st *bidirConnState, conn *websocket.Conn, reqParams map[string]any, onPCM func([]byte) error) (*bidirSession, error) {
+func startBidirSession(ctx context.Context, st *bidirConnState, epoch uint64, conn *websocket.Conn, reqParams map[string]any, onPCM func([]byte) error) (*bidirSession, error) {
 	sid := newUUID()
 	start, err := json.Marshal(map[string]any{
 		"event":      volcEventStartSession,
@@ -243,6 +274,7 @@ func startBidirSession(ctx context.Context, st *bidirConnState, conn *websocket.
 			_ = conn.SetReadDeadline(time.Time{})
 			s := &bidirSession{
 				st:       st,
+				epoch:    epoch,
 				conn:     conn,
 				sid:      sid,
 				onPCM:    onPCM,
@@ -339,9 +371,10 @@ func (s *bidirSession) fail(err error) {
 	s.mu.Unlock()
 }
 
-// end releases the warm connection's slot exactly once when the read loop
-// exits. A clean SessionFinished keeps the socket; anything else drops it so
-// the next session cannot read stale frames from the abandoned one.
+// end releases the session's connection exactly once when the read loop exits.
+// A clean SessionFinished returns the socket to the idle pool; anything else
+// closes it so the next session cannot read stale frames from the abandoned
+// one.
 func (s *bidirSession) end() {
 	s.mu.Lock()
 	if !s.finished {
@@ -350,12 +383,14 @@ func (s *bidirSession) end() {
 			s.err = errors.New("realtimify: tts session ended without SessionFinished")
 		}
 	}
-	if s.dropConn {
-		s.st.dropLocked()
-	}
+	clean := s.finished && !s.dropConn
 	s.finalErr = s.err
 	s.mu.Unlock()
-	s.st.mu.Unlock()
+	if clean {
+		s.st.put(s.conn, s.epoch)
+	} else {
+		_ = s.conn.Close()
+	}
 	close(s.done)
 }
 

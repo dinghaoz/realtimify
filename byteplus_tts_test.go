@@ -151,9 +151,12 @@ func TestBytePlusTTSStreamsFragmentsInOneSession(t *testing.T) {
 	f, tts := newFakeBytePlus(t)
 	defer func() { _ = tts.Close() }()
 
+	var gotMu sync.Mutex
 	var got [][]byte
 	session, err := tts.Open(context.Background(), TTSOptions{}, func(pcm []byte) error {
+		gotMu.Lock()
 		got = append(got, append([]byte(nil), pcm...))
+		gotMu.Unlock()
 		return nil
 	})
 	require.NoError(t, err)
@@ -161,8 +164,8 @@ func TestBytePlusTTSStreamsFragmentsInOneSession(t *testing.T) {
 	// Audio for the first fragment must be deliverable while text is still
 	// streaming — before the sentence and the reply are complete.
 	require.Eventually(t, func() bool {
-		f.mu.Lock()
-		defer f.mu.Unlock()
+		gotMu.Lock()
+		defer gotMu.Unlock()
 		return len(got) == 1
 	}, 2*time.Second, 5*time.Millisecond)
 	require.NoError(t, session.Write("we could open up fully remote roles."))
@@ -185,10 +188,120 @@ func TestBytePlusTTSStreamsFragmentsInOneSession(t *testing.T) {
 		volcEventTaskRequest,
 		volcEventFinishSession,
 	}, events)
-	require.Len(t, got, 3, "one chunk per TaskRequest plus the flush on Finish")
-	require.Equal(t, []byte{byte(len("To broaden your matches, "))}, got[0])
-	require.Equal(t, []byte{byte(len("we could open up fully remote roles."))}, got[1])
-	require.Equal(t, []byte{9}, got[2])
+	gotMu.Lock()
+	gotCopy := append([][]byte(nil), got...)
+	gotMu.Unlock()
+	require.Len(t, gotCopy, 3, "one chunk per TaskRequest plus the flush on Finish")
+	require.Equal(t, []byte{byte(len("To broaden your matches, "))}, gotCopy[0])
+	require.Equal(t, []byte{byte(len("we could open up fully remote roles."))}, gotCopy[1])
+	require.Equal(t, []byte{9}, gotCopy[2])
+}
+
+func openRecordingBytePlus(t *testing.T, ctx context.Context, tts *BytePlusTTS) (TTSSession, chan []byte) {
+	t.Helper()
+	audio := make(chan []byte, 8)
+	session, err := tts.Open(ctx, TTSOptions{}, func(pcm []byte) error {
+		audio <- append([]byte(nil), pcm...)
+		return nil
+	})
+	require.NoError(t, err)
+	return session, audio
+}
+
+func waitAudio(t *testing.T, audio <-chan []byte, ctx context.Context) []byte {
+	t.Helper()
+	select {
+	case pcm := <-audio:
+		return pcm
+	case <-ctx.Done():
+		t.Fatalf("no audio before deadline: %v", ctx.Err())
+		return nil
+	}
+}
+
+func TestBytePlusTTSReusesWarmConnectionAfterCleanFinish(t *testing.T) {
+	f, tts := newFakeBytePlus(t)
+	defer func() { _ = tts.Close() }()
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+
+	for i, text := range []string{"one", "two"} {
+		session, audio := openRecordingBytePlus(t, ctx, tts)
+		require.NoError(t, session.Write(text))
+		require.Equal(t, []byte{byte(len(text))}, waitAudio(t, audio, ctx), "session %d", i)
+		require.NoError(t, session.Finish())
+		require.Equal(t, []byte{9}, waitAudio(t, audio, ctx), "session %d final", i)
+	}
+	headers, _, _, _ := f.snapshot()
+	require.Len(t, headers, 1, "a cleanly finished reply leaves the connection warm for the next one")
+}
+
+// TestBytePlusTTSConcurrentSessionsUseSeparateConnections guards against
+// serializing every reply behind one provider-wide connection lock: two live
+// calls must be able to open and stream at the same time on their own vendor
+// connections.
+func TestBytePlusTTSConcurrentSessionsUseSeparateConnections(t *testing.T) {
+	f, tts := newFakeBytePlus(t)
+	defer func() { _ = tts.Close() }()
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+
+	first, audio1 := openRecordingBytePlus(t, ctx, tts)
+	require.NoError(t, first.Write("first"))
+	require.Equal(t, []byte{5}, waitAudio(t, audio1, ctx))
+
+	// The second reply must open and stream while the first is still open;
+	// a provider-wide lock or a single shared connection would block here until
+	// the first session finishes.
+	second, audio2 := openRecordingBytePlus(t, ctx, tts)
+	require.NoError(t, second.Write("second"))
+	require.Equal(t, []byte{6}, waitAudio(t, audio2, ctx))
+
+	require.NoError(t, first.Finish())
+	require.Equal(t, []byte{9}, waitAudio(t, audio1, ctx))
+	require.NoError(t, second.Finish())
+	require.Equal(t, []byte{9}, waitAudio(t, audio2, ctx))
+
+	headers, _, _, _ := f.snapshot()
+	require.Len(t, headers, 2, "concurrent replies each need their own vendor connection")
+}
+
+// TestBytePlusTTSCloseDoesNotBlockActiveSession: when a provider is shared, one
+// caller closing its pipeline must neither block on nor tear down another
+// caller's in-flight reply. The closed pool still must not hand a later reply
+// the connection that was active during Close.
+func TestBytePlusTTSCloseDoesNotBlockActiveSession(t *testing.T) {
+	f, tts := newFakeBytePlus(t)
+	defer func() { _ = tts.Close() }()
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+
+	active, audio := openRecordingBytePlus(t, ctx, tts)
+	require.NoError(t, active.Write("first"))
+	require.Equal(t, []byte{5}, waitAudio(t, audio, ctx))
+
+	closed := make(chan error, 1)
+	go func() { closed <- tts.Close() }()
+	select {
+	case err := <-closed:
+		require.NoError(t, err)
+	case <-ctx.Done():
+		t.Fatal("Close blocked on an active session")
+	}
+
+	require.NoError(t, active.Write("still"))
+	require.Equal(t, []byte{5}, waitAudio(t, audio, ctx))
+	require.NoError(t, active.Finish())
+	require.Equal(t, []byte{9}, waitAudio(t, audio, ctx))
+
+	next, nextAudio := openRecordingBytePlus(t, ctx, tts)
+	require.NoError(t, next.Write("next"))
+	require.Equal(t, []byte{4}, waitAudio(t, nextAudio, ctx))
+	require.NoError(t, next.Finish())
+	require.Equal(t, []byte{9}, waitAudio(t, nextAudio, ctx))
+
+	headers, _, _, _ := f.snapshot()
+	require.Len(t, headers, 2, "the connection active during Close is closed, not returned to the pool")
 }
 
 // TestBytePlusTTSOptionOverrides pins the layering: per-call options win over

@@ -126,17 +126,21 @@ func (t *MyTTS) Open(ctx context.Context, opts realtimify.TTSOptions, onPCM func
 > Volcengine expose a bidirectional streaming WebSocket that accepts a running
 > text stream and keeps prosody continuous across it (their docs explicitly say
 > not to add your own sentence splitting). The pipeline therefore writes the
-> raw LLM fragment stream into one session per reply; captions are still cut
-> into sentence-sized deltas separately. `TTS` intentionally has **no** one-shot
-> `Speak` method (a `SpeakText` helper exists only for non-streaming callers),
-> and tests pin one `Open` + multiple `Write`s + one `Finish` per reply.
+> raw LLM fragment stream into one session per reply; captions mirror the same
+> fragments (split only when a fragment exceeds `MaxCaptionRunes`) and are
+> emitted before the fragment reaches TTS. `TTS` intentionally has **no**
+> one-shot `Speak` method (a `SpeakText` helper exists only for non-streaming
+> callers), and tests pin one `Open` + multiple `Write`s + one `Finish` per
+> reply.
 
 The turn loop is provider-agnostic:
 
 - the raw LLM stream is written into a single TTS session per reply (the vendor
   segments sentences and keeps prosody continuous), so the first audio frame
-  does not wait for the whole reply; captions (`assistantTranscription`) are
-  emitted separately at sentence stops and never drive TTS;
+  does not wait for the whole reply; captions (`assistantTranscription`) follow
+  the same fragments immediately before each TTS write and never drive TTS, so
+  audio cannot outrun the transcript and an interrupted turn records every
+  fragment the caller was shown;
 - a tool call is emitted as `toolCall` and **does not** complete the turn; the
   client's `toolResponse` resumes the same turn, and the call/response pair is
   replayed to the model as history. If the caller speaks before the client
@@ -252,8 +256,8 @@ WebSocket session (~210 ms) buys nothing.
 go test -race ./...
 ```
 
-The suite covers the wire protocol, SAUC framing, TTS stream decoding, clause
-splitting, barge-in, tool round trips and option pass-through, all without
+The suite covers the wire protocol, SAUC framing, TTS stream decoding, caption
+chunking, barge-in, tool round trips and option pass-through, all without
 network access.
 
 Two groups are worth knowing about:
@@ -325,7 +329,7 @@ python3 web/e2e/barge_check.py --url http://127.0.0.1:8090
 
 The 豆包 (Volcengine) stack and any OpenAI-compatible model have their own
 probes (`volc_live_test.go`, tag `livee2e`): a barge-in must not poison the warm
-TTS connection for the next clause, a synthesized line read back through the
+TTS connection for the next reply, a synthesized line read back through the
 ASR stream must return its transcript, and the OpenAI-compatible client must
 stream text plus usage. Each probe skips on missing credentials.
 

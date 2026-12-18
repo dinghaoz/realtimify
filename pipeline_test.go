@@ -11,89 +11,61 @@ import (
 	"sync"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/gorilla/websocket"
 	"github.com/stretchr/testify/require"
 )
 
-func TestSentenceBufferSplits(t *testing.T) {
-	var b sentenceBuffer
-	got := b.push("你好，", 40)
-	require.Empty(t, got, "a short clause after one comma waits for more")
-	got = b.push("这是一次语音合成测试。后面还有", 40)
-	require.Equal(t, []string{"你好，这是一次语音合成测试。"}, got)
-	require.Equal(t, "后面还有", b.flush())
+func TestCaptionDeltasDoesNotBufferUntilSentenceStop(t *testing.T) {
+	// A fragment without punctuation must be captionable immediately: TTS gets
+	// the same fragment next, and buffering captions until a sentence stop lets
+	// audio arrive before the text and drops it from aborted-turn history.
+	fragment := "a sentence still being streamed"
+	require.Equal(t, []string{fragment}, captionDeltas(fragment, 200))
+	require.Nil(t, captionDeltas("", 200))
 }
 
-func TestSentenceBufferLongRun(t *testing.T) {
-	var b sentenceBuffer
-	got := b.push(strings.Repeat("a", 50), 20)
-	require.Len(t, got, 2)
-	for _, clause := range got {
-		require.LessOrEqual(t, len(clause), 20)
-	}
+func TestCaptionDeltasLongRun(t *testing.T) {
+	got := captionDeltas(strings.Repeat("a", 50), 20)
+	require.Equal(t, []string{strings.Repeat("a", 20), strings.Repeat("a", 20), strings.Repeat("a", 10)}, got)
 }
 
-func TestSentenceBufferBreaksEnglishAtWordBoundary(t *testing.T) {
-	// A long English clause without punctuation must be split between words,
-	// not inside one: a vendor TTS given the tail "ut" reads the letters
-	// separately from the word they belonged to.
-	var b sentenceBuffer
-	got := b.push("Please recommend a good running route for this weekend.", 20)
+func TestCaptionDeltasBreaksEnglishAtWordBoundary(t *testing.T) {
+	// An oversized English fragment is cut between words, not inside one: the
+	// client stitches deltas back together and a mid-word cut corrupts the
+	// text and history joins. The deltas must concatenate back exactly.
+	got := captionDeltas("Please recommend a good running route for this weekend.", 20)
 	require.Equal(t, []string{"Please recommend a ", "good running route ", "for this weekend."}, got)
-	require.Empty(t, b.flush())
+	require.Equal(t, "Please recommend a good running route for this weekend.", strings.Join(got, ""))
 
-	// The same holds when the tokens arrive one fragment at a time.
-	var streamed sentenceBuffer
-	var clauses []string
-	for _, fragment := range []string{"Please reco", "mmend a good run", "ning route for ", "this weekend."} {
-		clauses = append(clauses, streamed.push(fragment, 20)...)
+	// Fragments arriving one at a time are emitted as-is when under the cap.
+	fragments := []string{"Please reco", "mmend a good run", "ning route for ", "this weekend."}
+	var deltas []string
+	for _, fragment := range fragments {
+		deltas = append(deltas, captionDeltas(fragment, 20)...)
 	}
-	require.Empty(t, streamed.flush())
-	require.Equal(t, "Please recommend a good running route for this weekend.", strings.Join(clauses, ""))
+	require.Equal(t, fragments, deltas)
+	require.Equal(t, "Please recommend a good running route for this weekend.", strings.Join(deltas, ""))
 }
 
-func TestSentenceBufferKeepsCommaClausesTogether(t *testing.T) {
-	// A comma is not a sentence stop: cutting there makes the vendor speak two
-	// separate utterances and the listener hears a full stop mid-sentence.
-	var b sentenceBuffer
-	got := b.push("Got that, 3000 RMB a month.", 40)
-	require.Equal(t, []string{"Got that, 3000 RMB a month."}, got)
-	require.Empty(t, b.flush())
-
-	// A long comma clause belongs to the same sentence and waits for the stop.
-	got = b.push("This is a long enough clause, and here is more.", 80)
-	require.Equal(t, []string{"This is a long enough clause, and here is more."}, got)
-	require.Empty(t, b.flush())
-
-	// Chinese sentences have no spaces, so the comma is the whole natural pause.
-	got = b.push("今天天气很好，我们一起去公园散步吧。", 80)
-	require.Equal(t, []string{"今天天气很好，我们一起去公园散步吧。"}, got)
-	require.Empty(t, b.flush())
-}
-
-func TestSentenceBufferDefaultMaxCaptionRunesKeepsEnglishSentencesWhole(t *testing.T) {
-	// The caption cap must not cut English sentences at 40 runes (an old
-	// default did, which also used to force one TTS request per piece).
+func TestCaptionDeltasDefaultCapBoundsDeltasWithoutLosingText(t *testing.T) {
 	p := NewPipeline(Config{})
 	reply := "To broaden your matches, we could open up your work mode to include fully remote or on-site roles instead of just hybrid, or expand your location beyond Beijing. You could also add more skills or tech stack tools you know, or even consider contract roles alongside full-time. Let me know if you would like to adjust any of those!"
-	var b sentenceBuffer
-	got := b.push(reply, p.cfg.MaxCaptionRunes)
-	require.Equal(t, []string{
-		"To broaden your matches, we could open up your work mode to include fully remote or on-site roles instead of just hybrid, or expand your location beyond Beijing.",
-		" You could also add more skills or tech stack tools you know, or even consider contract roles alongside full-time.",
-		" Let me know if you would like to adjust any of those!",
-	}, got)
-	require.Empty(t, b.flush())
+	deltas := captionDeltas(reply, p.cfg.MaxCaptionRunes)
+	require.Greater(t, len(deltas), 1, "an oversized fragment is bounded")
+	for _, d := range deltas {
+		require.LessOrEqual(t, utf8.RuneCountInString(d), p.cfg.MaxCaptionRunes)
+	}
+	require.Equal(t, reply, strings.Join(deltas, ""))
 }
 
-func TestSentenceBufferCutsAtSoftStopWhenMaxRunesReached(t *testing.T) {
-	// maxRunes still bounds latency: the last comma is preferred over cutting
-	// inside a rune sequence that has no word boundary.
-	var b sentenceBuffer
-	got := b.push("这是一句很长很长的话，然后后面还有更多内容。", 20)
-	require.Equal(t, []string{"这是一句很长很长的话，", "然后后面还有更多内容。"}, got)
-	require.Empty(t, b.flush())
+func TestCaptionDeltasCutsAtSoftStopWhenMaxRunesReached(t *testing.T) {
+	// maxRunes still bounds latency: the last soft stop is preferred over
+	// cutting inside a rune sequence that has no word boundary.
+	deltas := captionDeltas("这是一句很长很长的话，然后后面还有更多内容。", 20)
+	require.Equal(t, []string{"这是一句很长很长的话，", "然后后面还有更多内容。"}, deltas)
+	require.Equal(t, "这是一句很长很长的话，然后后面还有更多内容。", strings.Join(deltas, ""))
 }
 
 func TestPipelineAssistantTranscriptionPreservesClauseSpacing(t *testing.T) {
@@ -117,6 +89,9 @@ func TestPipelineAssistantTranscriptionPreservesClauseSpacing(t *testing.T) {
 	// reply exactly: spaces after punctuation and between the words a max-rune
 	// split separated.
 	require.Equal(t, reply, strings.Join(sink.assistantText, ""))
+	for _, delta := range sink.assistantText {
+		require.LessOrEqual(t, utf8.RuneCountInString(delta), 20)
+	}
 	// TTS is not a caption consumer: it gets the raw LLM fragments in one
 	// session, never the caption-sized slices, so the vendor can segment the
 	// sentence itself and keep intonation continuous.
@@ -140,7 +115,7 @@ func TestPipelineRespondStreamsReplyInOneTTSSession(t *testing.T) {
 	require.Equal(t, []string{"第一句话。", "第二句", "话！"}, tts.writes)
 	require.Equal(t, 1, tts.finishes)
 	require.Equal(t, 0, tts.closes)
-	require.Equal(t, []string{"第一句话。", "第二句话！"}, sink.assistantText)
+	require.Equal(t, []string{"第一句话。", "第二句", "话！"}, sink.assistantText, "captions follow the raw stream fragments")
 	require.True(t, sink.turnComplete)
 	require.Equal(t, 1, len(sink.usageFrames))
 	require.Equal(t, []LLMMessage{{Role: "user", Text: "你好"}, {Role: "assistant", Text: "第一句话。第二句话！"}}, p.history)
@@ -191,6 +166,35 @@ func TestPipelineBargeInStopsAudio(t *testing.T) {
 	require.Equal(t, 1, tts.sessions)
 	require.Equal(t, 0, tts.finishes, "an interrupted reply must not be finished as if complete")
 	require.Equal(t, 1, tts.closes, "an interrupted reply aborts its vendor session")
+}
+
+// TestPipelineCaptionsUnpunctuatedFragmentBeforeAudioAndRecordsItOnAbort:
+// audio can arrive while the sentence is still incomplete. Captions must
+// already be emitted before the fragment reaches TTS, and an interruption
+// records that text in history instead of dropping it.
+func TestPipelineCaptionsUnpunctuatedFragmentBeforeAudioAndRecordsItOnAbort(t *testing.T) {
+	const first = "This sentence has no full stop yet"
+	llm := &fakeLLM{fragments: []string{first, " and continues"}}
+	tts := &fakeTTS{}
+	p := NewPipeline(Config{LLM: llm, TTS: tts})
+	sink := &recordingSink{}
+	var order []string
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	sink.onAssistant = func() { order = append(order, "caption") }
+	sink.onAudio = func() {
+		order = append(order, "audio")
+		cancel()
+	}
+
+	require.ErrorIs(t, p.Respond(ctx, "hello", sink), context.Canceled)
+	require.Equal(t, []string{"caption", "audio"}, order, "the caption must reach the client before audio for the same fragment")
+	require.Equal(t, []string{first}, sink.assistantText)
+	require.Len(t, sink.audio, 1)
+	require.Equal(t, []LLMMessage{
+		{Role: "user", Text: "hello"},
+		{Role: "assistant", Text: first},
+	}, p.history)
 }
 
 func TestPipelineStopsWhenTTSOpenFails(t *testing.T) {

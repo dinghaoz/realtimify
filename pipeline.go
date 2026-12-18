@@ -52,9 +52,9 @@ type asrTurn struct {
 
 func (t *asrTurn) finish() { t.once.Do(func() { close(t.done) }) }
 
-// defaultMaxCaptionRunes is the caption delta cap for a run without a sentence
-// stop. It only shapes AssistantTranscription frames; TTS receives the raw LLM
-// stream and the vendor owns sentence segmentation.
+// defaultMaxCaptionRunes bounds one AssistantTranscription delta. It only
+// shapes captions; TTS receives the raw LLM stream and the vendor owns sentence
+// segmentation.
 const defaultMaxCaptionRunes = 200
 
 // NewPipeline builds a pipeline from its configuration.
@@ -274,7 +274,7 @@ func (p *Pipeline) reportTranscriptLocked(ctx context.Context, turn *asrTurn, si
 
 // Respond produces one assistant turn: text LLM → streaming TTS. The whole
 // reply is written into one TTS session so the vendor keeps prosody continuous;
-// captions are still cut into sentence-sized deltas for the client.
+// captions mirror the raw fragments as they arrive and never drive TTS.
 func (p *Pipeline) Respond(ctx context.Context, userText string, sink Sink) error {
 	p.mu.Lock()
 	// The caller can speak again while a tool call is open (or while the client
@@ -475,21 +475,20 @@ func (p *Pipeline) generate(ctx context.Context, req LLMRequest, sink Sink) erro
 	if p.cfg.LLM == nil {
 		return errors.New("realtimify: pipeline has no LLM configured")
 	}
-	var buffered sentenceBuffer
 	var spoken strings.Builder
 
-	// Captions are emitted as sentence-sized deltas while the LLM streams;
-	// audio is synthesized by the single streaming TTS session below. A mutex
-	// serializes sink calls because the LLM callback and the session's audio
-	// reader both write to the sink.
+	// Captions mirror each LLM fragment as it arrives, before that fragment is
+	// written to TTS; audio is synthesized by the single streaming TTS session
+	// below. A mutex serializes sink calls because the LLM callback and the
+	// session's audio reader both write to the sink.
 	var sinkMu sync.Mutex
 	transcribe := func(text string) error {
 		if text == "" {
 			return nil
 		}
-		// Keep the original whitespace in the caption stream: sentences are cut
-		// after punctuation, and trimming each one before emitting it would
-		// concatenate them without the spaces ("NewYork", "month.And").
+		// Keep the original whitespace in the caption stream: fragments are
+		// forwarded verbatim, and trimming them before emitting would
+		// concatenate words without the spaces ("month.And").
 		sinkMu.Lock()
 		err := sink.AssistantTranscription(ctx, text)
 		sinkMu.Unlock()
@@ -545,9 +544,12 @@ func (p *Pipeline) generate(ctx context.Context, req LLMRequest, sink Sink) erro
 		if fragment == "" {
 			return nil
 		}
-		// Captions stay sentence-sized and whitespace-preserving.
-		for _, clause := range buffered.push(fragment, p.cfg.MaxCaptionRunes) {
-			if err := transcribe(clause); err != nil {
+		// Caption the fragment before handing it to TTS. Audio can come back
+		// while the sentence is still incomplete, and a barge-in then records
+		// only what has been captioned: buffering captions until a sentence
+		// stop would let audio (and later history) run ahead of the transcript.
+		for _, delta := range captionDeltas(fragment, p.cfg.MaxCaptionRunes) {
+			if err := transcribe(delta); err != nil {
 				return err
 			}
 		}
@@ -563,11 +565,6 @@ func (p *Pipeline) generate(ctx context.Context, req LLMRequest, sink Sink) erro
 		// second session per sentence — that is the inserted-period bug.
 		return session.Write(fragment)
 	})
-	if err == nil {
-		if rest := buffered.flush(); rest != "" {
-			err = transcribe(rest)
-		}
-	}
 	if ttsSession != nil {
 		if err != nil {
 			// The reply was cut short (barge-in, LLM or sink failure). Abort
@@ -662,58 +659,45 @@ func sameToolCalls(a, b []FunctionCall) bool {
 	return true
 }
 
-// sentenceBuffer turns a token stream into caption-sized deltas (it never feeds
-// TTS, which takes the raw LLM fragment stream). A sentence stop ends a delta;
-// a long run without one is cut at the last word boundary so captions advance
-// while the reply streams.
-type sentenceBuffer struct {
-	b strings.Builder
-}
-
-var hardStops = map[rune]bool{
-	'。': true, '！': true, '？': true, '；': true, '…': true,
-	'.': true, '!': true, '?': true, ';': true, '\n': true,
-}
-
-// softStops do not end a caption delta; they are only remembered as a fallback
-// cut point when maxRunes is reached.
+// softStops are preferred cut points when a fragment exceeds maxRunes.
 var softStops = map[rune]bool{'，': true, ',': true, '、': true, '：': true, ':': true}
 
-// push appends a fragment and returns every clause completed by it.
-func (b *sentenceBuffer) push(fragment string, maxRunes int) []string {
-	b.b.WriteString(fragment)
+// captionDeltas turns one LLM fragment into caption deltas no longer than
+// maxRunes. Captions are never held back for a sentence stop: the fragment is
+// written to TTS right after its captions, and audio for it can arrive before
+// the sentence ends. Buffering captions until punctuation made audio outrun the
+// transcript and, on barge-in, dropped words the caller already heard from the
+// assistant history. A short fragment is emitted verbatim; an oversized one is
+// cut at a word or soft-punctuation boundary where possible, and the deltas
+// concatenate back to the original fragment byte for byte.
+func captionDeltas(fragment string, maxRunes int) []string {
+	if fragment == "" {
+		return nil
+	}
+	if maxRunes <= 0 {
+		maxRunes = defaultMaxCaptionRunes
+	}
 	var out []string
 	for {
-		text := b.b.String()
-		cut := clauseEnd(text, maxRunes)
-		if cut <= 0 {
-			return out
+		if utf8.RuneCountInString(fragment) <= maxRunes {
+			return append(out, fragment)
 		}
-		out = append(out, text[:cut])
-		b.b.Reset()
-		b.b.WriteString(text[cut:])
+		cut := captionCut(fragment, maxRunes)
+		out = append(out, fragment[:cut])
+		fragment = fragment[cut:]
 	}
 }
 
-// flush returns whatever is left.
-func (b *sentenceBuffer) flush() string {
-	rest := b.b.String()
-	b.b.Reset()
-	return rest
-}
-
-// clauseEnd returns the byte offset just past the clause boundary, or 0 when
-// the buffer has no complete clause yet.
-func clauseEnd(text string, maxRunes int) int {
+// captionCut returns the byte offset at which to cut text longer than
+// maxRunes, preferring the last soft stop or word boundary within the cap so a
+// delta does not end mid-word.
+func captionCut(text string, maxRunes int) int {
 	runes := 0
 	lastSoft := 0
 	lastSpace := 0
 	for i, r := range text {
 		runes++
 		end := i + utf8.RuneLen(r)
-		if hardStops[r] {
-			return end
-		}
 		if softStops[r] {
 			lastSoft = end
 		}
@@ -730,5 +714,5 @@ func clauseEnd(text string, maxRunes int) int {
 			return end
 		}
 	}
-	return 0
+	return len(text)
 }

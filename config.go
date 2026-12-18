@@ -148,9 +148,11 @@ type Config struct {
 	// until UpdateTools replaces them.
 	Tools []Tool
 
-	// MaxCaptionRunes bounds one AssistantTranscription delta so captions appear
-	// while the reply streams. It only affects captions: TTS receives the raw
-	// LLM fragment stream and lets the vendor choose sentence boundaries. Zero
-	// means 200 runes.
+	// MaxCaptionRunes bounds one AssistantTranscription delta. Captions follow
+	// the raw LLM fragments as they arrive (before the same fragment is written
+	// to TTS) so audio, captions and aborted-turn history stay in step; only an
+	// oversized fragment is split, at a word or soft-punctuation boundary. It
+	// only affects captions: TTS receives the raw fragment stream and lets the
+	// vendor choose sentence boundaries. Zero means 200 runes.
 	MaxCaptionRunes int
 }

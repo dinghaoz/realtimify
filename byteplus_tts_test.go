@@ -304,6 +304,90 @@ func TestBytePlusTTSCloseDoesNotBlockActiveSession(t *testing.T) {
 	require.Len(t, headers, 2, "the connection active during Close is closed, not returned to the pool")
 }
 
+// TestBytePlusTTSSessionFinishAfterAbortOrFailureDoesNotPoolConnection: a
+// SessionFinished frame can race with a barge-in / Close (or a failed write).
+// The handler must not turn the session clean once abort or failure owns the
+// connection, or end() returns a connection that is being cancelled and closed
+// to the idle pool; the next reply could then write concurrently with the old
+// cancel and be torn down by the old Close.
+func TestBytePlusTTSSessionFinishAfterAbortOrFailureDoesNotPoolConnection(t *testing.T) {
+	cases := []struct {
+		name      string
+		interrupt func(*testing.T, *bidirSession) func()
+	}{
+		{
+			name: "abort",
+			interrupt: func(t *testing.T, s *bidirSession) func() {
+				// Hold writeMu so abort() sets aborted/dropConn under s.mu and
+				// then blocks before sendCancel/Close, leaving the connection
+				// alive while the finish frame arrives.
+				s.writeMu.Lock()
+				var once sync.Once
+				done := make(chan struct{})
+				go func() {
+					_ = s.Close()
+					close(done)
+				}()
+				require.Eventually(t, func() bool {
+					s.mu.Lock()
+					defer s.mu.Unlock()
+					return s.aborted
+				}, time.Second, time.Millisecond)
+				return func() {
+					once.Do(func() {
+						s.writeMu.Unlock()
+						select {
+						case <-done:
+						case <-time.After(2 * time.Second):
+							t.Fatal("abort did not finish")
+						}
+					})
+				}
+			},
+		},
+		{
+			name: "write failure",
+			interrupt: func(_ *testing.T, s *bidirSession) func() {
+				s.fail(errors.New("write failed"))
+				return func() {}
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			f, tts := newFakeBytePlus(t)
+			defer func() { _ = tts.Close() }()
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+
+			session, err := tts.Open(ctx, TTSOptions{}, func([]byte) error { return nil })
+			require.NoError(t, err)
+			s := session.(*bidirSession)
+			release := tc.interrupt(t, s)
+			defer release()
+
+			// Send FinishSession directly: the normal writeFrame path refuses
+			// writes once abort/failure has marked the session over.
+			require.NoError(t, writeBidirFrame(s.conn, volcFrame(
+				volcMsgFullClient, volcFlagWithEvent, volcEventFinishSession, s.sid, []byte("{}"))))
+			select {
+			case <-s.done:
+			case <-ctx.Done():
+				t.Fatal("read loop did not finish after SessionFinished")
+			}
+			release()
+
+			tts.conn.mu.Lock()
+			idle := len(tts.conn.idle)
+			tts.conn.mu.Unlock()
+			require.Zero(t, idle, "an aborted/failed session must not pool its connection")
+			headers, _, _, _ := f.snapshot()
+			require.Len(t, headers, 1)
+		})
+	}
+}
+
 // TestBytePlusTTSOptionOverrides pins the layering: per-call options win over
 // the provider defaults, and the provider defaults win over the vendor default.
 func TestBytePlusTTSOptionOverrides(t *testing.T) {

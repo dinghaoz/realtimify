@@ -351,8 +351,13 @@ func (s *bidirSession) readLoop() {
 			}
 		case volcEventSessionFinish:
 			s.mu.Lock()
-			s.finished = true
-			s.dropConn = false
+			// A finish that races with abort() or a write failure must not
+			// make the session look clean: the connection is still owned by
+			// the aborting path and may already be closing.
+			if !s.aborted && s.err == nil {
+				s.finished = true
+				s.dropConn = false
+			}
 			s.mu.Unlock()
 			return
 		case volcEventSessionCancel:
@@ -383,7 +388,7 @@ func (s *bidirSession) end() {
 			s.err = errors.New("realtimify: tts session ended without SessionFinished")
 		}
 	}
-	clean := s.finished && !s.dropConn
+	clean := s.finished && !s.dropConn && !s.aborted && s.err == nil
 	s.finalErr = s.err
 	s.mu.Unlock()
 	if clean {

@@ -54,17 +54,47 @@ func TestSentenceBufferBreaksEnglishAtWordBoundary(t *testing.T) {
 	require.Equal(t, "Please recommend a good running route for this weekend.", strings.Join(clauses, ""))
 }
 
-func TestSentenceBufferMergesShortSoftClauses(t *testing.T) {
-	// A short comma clause must wait for the next boundary instead of paying a
-	// separate TTS request.
+func TestSentenceBufferKeepsCommaClausesTogether(t *testing.T) {
+	// A comma is not a sentence stop: cutting there makes the vendor speak two
+	// separate utterances and the listener hears a full stop mid-sentence.
 	var b sentenceBuffer
 	got := b.push("Got that, 3000 RMB a month.", 40)
 	require.Equal(t, []string{"Got that, 3000 RMB a month."}, got)
 	require.Empty(t, b.flush())
 
-	// Once a soft clause is long enough it still cuts at the comma.
+	// A long comma clause belongs to the same sentence and waits for the stop.
 	got = b.push("This is a long enough clause, and here is more.", 80)
-	require.Equal(t, []string{"This is a long enough clause,", " and here is more."}, got)
+	require.Equal(t, []string{"This is a long enough clause, and here is more."}, got)
+	require.Empty(t, b.flush())
+
+	// Chinese sentences have no spaces, so the comma is the whole natural pause.
+	got = b.push("今天天气很好，我们一起去公园散步吧。", 80)
+	require.Equal(t, []string{"今天天气很好，我们一起去公园散步吧。"}, got)
+	require.Empty(t, b.flush())
+}
+
+func TestSentenceBufferDefaultMaxClauseRunesKeepsEnglishSentencesWhole(t *testing.T) {
+	// English sentences run well past 40 runes. A default cap that small cut
+	// them mid-sentence, and every cut is a separate TTS request, so the
+	// listener heard a full stop in the middle of the sentence.
+	p := NewPipeline(Config{})
+	reply := "To broaden your matches, we could open up your work mode to include fully remote or on-site roles instead of just hybrid, or expand your location beyond Beijing. You could also add more skills or tech stack tools you know, or even consider contract roles alongside full-time. Let me know if you would like to adjust any of those!"
+	var b sentenceBuffer
+	got := b.push(reply, p.cfg.MaxClauseRunes)
+	require.Equal(t, []string{
+		"To broaden your matches, we could open up your work mode to include fully remote or on-site roles instead of just hybrid, or expand your location beyond Beijing.",
+		" You could also add more skills or tech stack tools you know, or even consider contract roles alongside full-time.",
+		" Let me know if you would like to adjust any of those!",
+	}, got)
+	require.Empty(t, b.flush())
+}
+
+func TestSentenceBufferCutsAtSoftStopWhenMaxRunesReached(t *testing.T) {
+	// maxRunes still bounds latency: the last comma is preferred over cutting
+	// inside a rune sequence that has no word boundary.
+	var b sentenceBuffer
+	got := b.push("这是一句很长很长的话，然后后面还有更多内容。", 20)
+	require.Equal(t, []string{"这是一句很长很长的话，", "然后后面还有更多内容。"}, got)
 	require.Empty(t, b.flush())
 }
 

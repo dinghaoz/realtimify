@@ -65,7 +65,7 @@ pipeline := realtimify.NewPipeline(realtimify.Config{
 		Temperature:       0.6,
 	},
 	Tools:          setup.Tools, // function declarations from the client's setup frame
-	MaxClauseRunes: 40,          // split long replies so audio starts early
+	MaxClauseRunes: 200,         // fallback cut cap for runs without a sentence stop
 })
 
 srv := &realtimify.Server{
@@ -119,8 +119,10 @@ func (t *MyTTS) Speak(ctx context.Context, text string, opts realtimify.TTSOptio
 
 The turn loop is provider-agnostic:
 
-- the LLM stream is split at punctuation, and each clause is spoken as soon as
-  it completes — the first audio frame does not wait for the whole reply;
+- the LLM stream is split at sentence stops (commas do not cut: each clause is
+  one TTS request ending in sentence-final intonation), and each clause is
+  spoken as soon as it completes — the first audio frame does not wait for the
+  whole reply;
 - a tool call is emitted as `toolCall` and **does not** complete the turn; the
   client's `toolResponse` resumes the same turn, and the call/response pair is
   replayed to the model as history. If the caller speaks before the client

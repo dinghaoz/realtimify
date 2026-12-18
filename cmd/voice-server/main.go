@@ -49,7 +49,7 @@ func main() {
 		ttsModel    = flag.String("tts-model", "", "TTS model (empty = account default)")
 		temperature = flag.Float64("temperature", 0.6, "LLM sampling temperature")
 		maxTokens   = flag.Int("max-tokens", 0, "LLM max output tokens (0 = provider default)")
-		clauseRunes = flag.Int("clause-runes", 40, "max runes per TTS clause before an early cut")
+		clauseRunes = flag.Int("clause-runes", 200, "max runes per TTS clause before an early cut")
 		system      = flag.String("system", "你是一个实时语音助手。回答口语化、简短，最多两句话。", "fallback system instruction")
 
 		provider        = flag.String("provider", "gemini", "default backend bundle: gemini | doubao")

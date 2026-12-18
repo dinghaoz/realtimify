@@ -53,10 +53,19 @@ type asrTurn struct {
 
 func (t *asrTurn) finish() { t.once.Do(func() { close(t.done) }) }
 
+// defaultMaxClauseRunes is the fallback cut cap for a run without a sentence
+// stop. Sentence stops still cut immediately; this only bounds latency for
+// unpunctuated text.
+const defaultMaxClauseRunes = 200
+
 // NewPipeline builds a pipeline from its configuration.
 func NewPipeline(cfg Config) *Pipeline {
 	if cfg.MaxClauseRunes <= 0 {
-		cfg.MaxClauseRunes = 40
+		// One clause is one TTS request, and the vendor ends each request with
+		// sentence-final intonation. A cut mid-sentence (maxRunes reached
+		// before a sentence stop) is therefore audible as a full stop, so the
+		// cap has to be larger than a normal English sentence (~160 runes).
+		cfg.MaxClauseRunes = defaultMaxClauseRunes
 	}
 	return &Pipeline{cfg: cfg}
 }
@@ -666,7 +675,7 @@ func sameToolCalls(a, b []FunctionCall) bool {
 }
 
 // sentenceBuffer turns a token stream into clauses that are worth a TTS call.
-// Punctuation ends a clause; a long run without punctuation is cut at the last
+// A sentence stop ends a clause; a long run without one is cut at the last
 // word boundary so speech starts early.
 type sentenceBuffer struct {
 	b strings.Builder
@@ -677,12 +686,11 @@ var hardStops = map[rune]bool{
 	'.': true, '!': true, '?': true, ';': true, '\n': true,
 }
 
+// softStops do not end a clause: the vendor synthesizes each TTS call as a
+// complete utterance, so cutting at a comma/colon drops the sentence-final
+// intonation in the middle of the sentence and the listener hears a full stop.
+// They are only remembered as a fallback cut point when maxRunes is reached.
 var softStops = map[rune]bool{'，': true, ',': true, '、': true, '：': true, ':': true}
-
-// minSoftClauseRunes keeps a comma/colon from creating a very short TTS call
-// ("Got that,") whose synthesis latency can leave an audible gap before the
-// next clause. Hard sentence stops still cut immediately.
-const minSoftClauseRunes = 16
 
 // push appends a fragment and returns every clause completed by it.
 func (b *sentenceBuffer) push(fragment string, maxRunes int) []string {
@@ -720,9 +728,6 @@ func clauseEnd(text string, maxRunes int) int {
 			return end
 		}
 		if softStops[r] {
-			if runes >= minSoftClauseRunes {
-				return end
-			}
 			lastSoft = end
 		}
 		if unicode.IsSpace(r) && r != '\n' {

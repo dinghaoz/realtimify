@@ -108,6 +108,8 @@ type Config struct {
 	Tools []Tool
 
 	// MaxClauseRunes splits long replies so the first audio frame does not wait
-	// for a whole paragraph. Zero means 40 runes.
+	// for a whole paragraph. Zero means 200 runes: a sentence stop always ends
+	// a clause, and this only caps a run without one, so cutting stays rare
+	// enough not to split an ordinary English sentence.
 	MaxClauseRunes int
 }

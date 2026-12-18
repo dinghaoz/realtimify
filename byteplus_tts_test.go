@@ -21,14 +21,17 @@ import (
 // chunk per TaskRequest plus a final chunk on FinishSession, the way the vendor
 // emits audio while text is still arriving.
 type fakeBytePlusServer struct {
-	mu          sync.Mutex
-	headers     []http.Header
-	reqParams   map[string]any
-	tasks       []string
-	events      []int32
-	failOnTask  error
-	closeOnTask bool
-	audioChunks [][]byte
+	mu               sync.Mutex
+	headers          []http.Header
+	reqParams        map[string]any
+	tasks            []string
+	events           []int32
+	failOnTask       error
+	closeOnTask      bool
+	closeAfterFinish bool
+	audioChunks      [][]byte
+	closed           chan struct{}
+	closeOnce        sync.Once
 }
 
 func (f *fakeBytePlusServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -37,7 +40,12 @@ func (f *fakeBytePlusServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		return
 	}
-	defer func() { _ = c.Close() }()
+	defer func() {
+		_ = c.Close()
+		if f.closed != nil {
+			f.closeOnce.Do(func() { close(f.closed) })
+		}
+	}()
 
 	f.mu.Lock()
 	f.headers = append(f.headers, r.Header.Clone())
@@ -106,11 +114,15 @@ func (f *fakeBytePlusServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		case volcEventFinishSession:
 			f.mu.Lock()
 			f.audioChunks = append(f.audioChunks, []byte("final"))
+			closeAfterFinish := f.closeAfterFinish
 			f.mu.Unlock()
 			if err := writeFakeTTSEvent(c, volcEventTTSResponse, sid, []byte{9}); err != nil {
 				return
 			}
 			if err := writeFakeTTSEvent(c, volcEventSessionFinish, sid, nil); err != nil {
+				return
+			}
+			if closeAfterFinish {
 				return
 			}
 		case volcEventCancelSession:
@@ -137,7 +149,7 @@ func (f *fakeBytePlusServer) snapshot() (headers []http.Header, reqParams map[st
 
 func newFakeBytePlus(t *testing.T) (*fakeBytePlusServer, *BytePlusTTS) {
 	t.Helper()
-	f := &fakeBytePlusServer{}
+	f := &fakeBytePlusServer{closed: make(chan struct{})}
 	ts := httptest.NewServer(f)
 	t.Cleanup(ts.Close)
 	return f, &BytePlusTTS{APIKey: "test-key", URL: "ws" + strings.TrimPrefix(ts.URL, "http"), Speaker: "voice"}
@@ -386,6 +398,64 @@ func TestBytePlusTTSSessionFinishAfterAbortOrFailureDoesNotPoolConnection(t *tes
 			require.Len(t, headers, 1)
 		})
 	}
+}
+
+// TestBytePlusTTSRedialsWhenVendorClosesWarmConnection: the vendor may close a
+// pooled socket while it is idle. The next Open must drop the stale connection
+// and redial once instead of failing the caller's reply.
+func TestBytePlusTTSRedialsWhenVendorClosesWarmConnection(t *testing.T) {
+	f, tts := newFakeBytePlus(t)
+	defer func() { _ = tts.Close() }()
+	f.mu.Lock()
+	f.closeAfterFinish = true
+	f.mu.Unlock()
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+
+	first, audio := openRecordingBytePlus(t, ctx, tts)
+	require.NoError(t, first.Write("one"))
+	require.Equal(t, []byte{3}, waitAudio(t, audio, ctx))
+	require.NoError(t, first.Finish())
+	require.Equal(t, []byte{9}, waitAudio(t, audio, ctx))
+	select {
+	case <-f.closed:
+	case <-ctx.Done():
+		t.Fatal("the fake vendor did not close the warm connection")
+	}
+
+	second, audio2 := openRecordingBytePlus(t, ctx, tts)
+	require.NoError(t, second.Write("two"))
+	require.Equal(t, []byte{3}, waitAudio(t, audio2, ctx))
+	require.NoError(t, second.Finish())
+	require.Equal(t, []byte{9}, waitAudio(t, audio2, ctx))
+
+	headers, _, _, _ := f.snapshot()
+	require.Len(t, headers, 2, "a vendor-closed warm connection must be dropped and redialed once")
+}
+
+// TestBytePlusTTSRefusesWritesAfterSessionEnded: once a session finished or was
+// aborted, further Write/Finish calls must fail instead of writing into a
+// socket that may already belong to another reply.
+func TestBytePlusTTSRefusesWritesAfterSessionEnded(t *testing.T) {
+	_, tts := newFakeBytePlus(t)
+	defer func() { _ = tts.Close() }()
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+
+	finished, audio := openRecordingBytePlus(t, ctx, tts)
+	require.NoError(t, finished.Write(""))
+	require.NoError(t, finished.Write("hi"))
+	require.Equal(t, []byte{2}, waitAudio(t, audio, ctx))
+	require.NoError(t, finished.Finish())
+	require.ErrorContains(t, finished.Write("late"), "closed")
+	require.ErrorContains(t, finished.Finish(), "closed")
+	require.NoError(t, finished.Close())
+
+	aborted, _ := openRecordingBytePlus(t, ctx, tts)
+	require.NoError(t, aborted.Close())
+	require.ErrorContains(t, aborted.Write("late"), "closed")
+	require.ErrorContains(t, aborted.Finish(), "closed")
+	require.NoError(t, aborted.Close(), "Close is idempotent")
 }
 
 // TestBytePlusTTSOptionOverrides pins the layering: per-call options win over

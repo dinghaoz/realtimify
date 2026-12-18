@@ -115,7 +115,7 @@ func (f *fakeTTSServer) snapshot() (dials int, events []int32, cancels int) {
 func speakAll(t *testing.T, tts *VolcTTS, ctx context.Context, text string) int {
 	t.Helper()
 	var n int
-	require.NoError(t, tts.Speak(ctx, text, TTSOptions{SampleRate: 24000}, func(pcm []byte) error {
+	require.NoError(t, SpeakText(ctx, tts, text, TTSOptions{SampleRate: 24000}, func(pcm []byte) error {
 		n += len(pcm)
 		return nil
 	}))
@@ -143,6 +143,30 @@ func TestVolcTTSSpeaksClausesOnOneWarmConnection(t *testing.T) {
 	}, events)
 }
 
+// TestVolcTTSStreamsMultipleTaskRequestsInOneSession is the protocol-level
+// guardrail shared with BytePlus: one reply is one StartSession carrying all
+// text fragments as TaskRequests, followed by one FinishSession.
+func TestVolcTTSStreamsMultipleTaskRequestsInOneSession(t *testing.T) {
+	f, tts := newFakeTTS(t)
+	defer func() { _ = tts.Close() }()
+
+	session, err := tts.Open(context.Background(), TTSOptions{SampleRate: 24000}, func([]byte) error { return nil })
+	require.NoError(t, err)
+	require.NoError(t, session.Write("To broaden your matches, "))
+	require.NoError(t, session.Write("we could open up fully remote roles."))
+	require.NoError(t, session.Finish())
+
+	dials, events, _ := f.snapshot()
+	require.Equal(t, 1, dials)
+	require.Equal(t, []int32{
+		volcEventStartConnection,
+		volcEventStartSession,
+		volcEventTaskRequest,
+		volcEventTaskRequest,
+		volcEventFinishSession,
+	}, events, "the whole reply must be streamed in one session")
+}
+
 // TestVolcTTSBargeInDropsTheConnection: a callback that refuses audio (a
 // barge-in) ends the session early. The vendor keeps sending frames nobody
 // reads, so the connection cannot be reused — the next clause would see a stale
@@ -153,7 +177,7 @@ func TestVolcTTSBargeInDropsTheConnection(t *testing.T) {
 
 	barged := errors.New("barged in")
 	var first int
-	err := tts.Speak(context.Background(), "很长的一句。", TTSOptions{SampleRate: 24000}, func(pcm []byte) error {
+	err := SpeakText(context.Background(), tts, "很长的一句。", TTSOptions{SampleRate: 24000}, func(pcm []byte) error {
 		first += len(pcm)
 		if first >= fakeTTSChunk {
 			return barged
@@ -177,7 +201,7 @@ func TestVolcTTSCancelledContextDropsTheConnection(t *testing.T) {
 	defer func() { _ = tts.Close() }()
 
 	ctx, cancel := context.WithCancel(context.Background())
-	err := tts.Speak(ctx, "很长的一句。", TTSOptions{SampleRate: 24000}, func([]byte) error {
+	err := SpeakText(ctx, tts, "很长的一句。", TTSOptions{SampleRate: 24000}, func([]byte) error {
 		cancel()
 		return ctx.Err()
 	})
@@ -220,12 +244,12 @@ func TestVolcTTSSessionFailDropsTheConnection(t *testing.T) {
 
 	tts := &VolcTTS{AppID: "app", AccessKey: "token", Voice: "voice",
 		Endpoint: "ws" + strings.TrimPrefix(ts.URL, "http")}
-	err := tts.Speak(context.Background(), "你好。", TTSOptions{}, func([]byte) error { return nil })
+	err := SpeakText(context.Background(), tts, "你好。", TTSOptions{}, func([]byte) error { return nil })
 	require.ErrorContains(t, err, "quota exceeded")
 }
 
 func TestVolcTTSRequiresCredentials(t *testing.T) {
-	err := (&VolcTTS{}).Speak(context.Background(), "你好。", TTSOptions{}, func([]byte) error { return nil })
+	err := SpeakText(context.Background(), &VolcTTS{}, "你好。", TTSOptions{}, func([]byte) error { return nil })
 	require.ErrorContains(t, err, "appid/access token is empty")
 }
 
@@ -283,7 +307,7 @@ func TestVolcTTSSurfacesVendorError(t *testing.T) {
 
 	tts := &VolcTTS{AppID: "app", AccessKey: "token", Voice: "voice",
 		Endpoint: "ws" + strings.TrimPrefix(ts.URL, "http")}
-	err := tts.Speak(context.Background(), "你好。", TTSOptions{}, func([]byte) error { return nil })
+	err := SpeakText(context.Background(), tts, "你好。", TTSOptions{}, func([]byte) error { return nil })
 	require.ErrorContains(t, err, "45000001")
 	require.ErrorContains(t, err, "quota exceeded")
 }

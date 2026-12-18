@@ -54,11 +54,52 @@ type ASREndSignal interface {
 	Ended() <-chan struct{}
 }
 
-// TTS synthesizes one clause into audio.
+// TTS opens one streaming synthesis session per assistant reply.
+//
+// The pipeline writes the LLM's text fragments into the same session as they
+// arrive; the provider must let the vendor segment them into sentences and keep
+// prosody continuous across the whole reply. Do NOT synthesize one clause per
+// call (a new request or session per sentence/comma): every independent
+// synthesis ends with sentence-final intonation, which the listener hears as a
+// full stop inserted in the middle of a sentence. BytePlus and Volcengine
+// expose their bidirectional WebSocket API for exactly this, and both clients
+// in this package implement it. The interface intentionally has no one-shot
+// Speak method — that shape is the bug.
 type TTS interface {
-	// Speak streams audio for text. onPCM is called with successive PCM
-	// fragments; returning an error stops synthesis (barge-in).
-	Speak(ctx context.Context, text string, opts TTSOptions, onPCM func(pcm []byte) error) error
+	Open(ctx context.Context, opts TTSOptions, onPCM func(pcm []byte) error) (TTSSession, error)
+}
+
+// TTSSession is one open synthesis stream for one assistant reply.
+//
+// Write appends a text fragment to the stream and never finalizes a sentence.
+// Finish signals that no more text will arrive and blocks until every audio
+// frame has been delivered. Close aborts the session (barge-in); it is safe
+// after Finish and safe to call more than once.
+//
+// If onPCM returns an error, the session aborts and the error surfaces from
+// Write or Finish.
+type TTSSession interface {
+	Write(text string) error
+	Finish() error
+	Close() error
+}
+
+// SpeakText synthesizes one complete string through the streaming API. It is a
+// convenience for non-streaming callers (HTTP shims, probes); the pipeline
+// never uses it, because splitting a reply across calls breaks prosody.
+func SpeakText(ctx context.Context, tts TTS, text string, opts TTSOptions, onPCM func(pcm []byte) error) error {
+	if text == "" {
+		return nil
+	}
+	session, err := tts.Open(ctx, opts, onPCM)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = session.Close() }()
+	if err := session.Write(text); err != nil {
+		return err
+	}
+	return session.Finish()
 }
 
 // TTSOptions configures one synthesis call.
@@ -107,9 +148,9 @@ type Config struct {
 	// until UpdateTools replaces them.
 	Tools []Tool
 
-	// MaxClauseRunes splits long replies so the first audio frame does not wait
-	// for a whole paragraph. Zero means 200 runes: a sentence stop always ends
-	// a clause, and this only caps a run without one, so cutting stays rare
-	// enough not to split an ordinary English sentence.
-	MaxClauseRunes int
+	// MaxCaptionRunes bounds one AssistantTranscription delta so captions appear
+	// while the reply streams. It only affects captions: TTS receives the raw
+	// LLM fragment stream and lets the vendor choose sentence boundaries. Zero
+	// means 200 runes.
+	MaxCaptionRunes int
 }

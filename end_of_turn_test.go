@@ -105,32 +105,45 @@ func (e *sinkCaptureEngine) SubmitToolResults(context.Context, []FunctionRespons
 func (e *sinkCaptureEngine) UpdateTools(context.Context, []Tool) error { return nil }
 func (e *sinkCaptureEngine) Close() error                              { return nil }
 
-// holdFirstTTS speaks audio immediately and then keeps the first call open, so
-// a test has a live reply to barge in on. Later calls return at once.
+// holdFirstTTS emits audio immediately and then keeps its first streaming
+// session open until released or cancelled, so a test has a live reply to barge
+// in on. Later sessions finish at once.
 type holdFirstTTS struct {
 	mu      sync.Mutex
 	calls   int
 	release chan struct{}
 }
 
-func (h *holdFirstTTS) Speak(ctx context.Context, _ string, _ TTSOptions, onPCM func([]byte) error) error {
+func (h *holdFirstTTS) Open(ctx context.Context, _ TTSOptions, onPCM func([]byte) error) (TTSSession, error) {
 	if err := onPCM([]byte{0, 0}); err != nil {
-		return err
+		return nil, err
 	}
 	h.mu.Lock()
 	first := h.calls == 0
 	h.calls++
 	h.mu.Unlock()
-	if !first {
+	return &holdFirstSession{ctx: ctx, first: first, release: h.release}, nil
+}
+
+type holdFirstSession struct {
+	ctx     context.Context
+	first   bool
+	release chan struct{}
+}
+
+func (s *holdFirstSession) Write(string) error { return nil }
+func (s *holdFirstSession) Finish() error {
+	if !s.first {
 		return nil
 	}
 	select {
-	case <-ctx.Done():
-		return ctx.Err()
-	case <-h.release:
+	case <-s.ctx.Done():
+		return s.ctx.Err()
+	case <-s.release:
 		return nil
 	}
 }
+func (s *holdFirstSession) Close() error { return nil }
 
 // TestServerEndsTheTurnWhenTheRecognizerDoes: with server-side VAD the turn
 // usually ends after 1.6 s of silence. A recognizer that reports its own end of

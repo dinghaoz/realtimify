@@ -6,16 +6,11 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/binary"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
-	"os"
-	"sync"
 	"time"
-
-	"github.com/gorilla/websocket"
 )
 
 // VolcTTS is Volcengine's bidirectional streaming speech synthesis ("豆包语音"
@@ -42,8 +37,7 @@ type VolcTTS struct {
 	// Endpoint defaults to wss://openspeech.bytedance.com/api/v3/tts/bidirection.
 	Endpoint string
 
-	mu   sync.Mutex
-	conn *websocket.Conn
+	conn bidirConnState
 }
 
 const volcTTSEndpoint = "wss://openspeech.bytedance.com/api/v3/tts/bidirection"
@@ -206,148 +200,19 @@ func parseVolcMessage(b []byte) (volcMessage, error) {
 	return m, nil
 }
 
-// Speak implements TTS. Each call is one session on the shared connection.
-func (v *VolcTTS) Speak(ctx context.Context, text string, opts TTSOptions, onPCM func([]byte) error) error {
+// Open starts one streaming synthesis session on the warm vendor connection.
+func (v *VolcTTS) Open(ctx context.Context, opts TTSOptions, onPCM func(pcm []byte) error) (TTSSession, error) {
 	if v.AppID == "" || v.AccessKey == "" {
-		return errors.New("realtimify: volcengine appid/access token is empty")
+		return nil, errors.New("realtimify: volcengine appid/access token is empty")
 	}
-	speaker := opts.Voice
-	if speaker == "" {
-		speaker = v.Voice
+	cfg := v.config()
+	if opts.Voice == "" && cfg.speaker == "" {
+		return nil, errors.New("realtimify: volcengine voice is empty")
 	}
-	if speaker == "" {
-		return errors.New("realtimify: volcengine voice is empty")
-	}
-	rate := opts.SampleRate
-	if rate == 0 {
-		rate = 24000
-	}
-
-	v.mu.Lock()
-	defer v.mu.Unlock()
-
-	conn, err := v.dial(ctx)
-	if err != nil {
-		return err
-	}
-	// A cancelled turn must interrupt the read below, so closing the socket is
-	// the only reliable way out of a blocking receive.
-	stop := make(chan struct{})
-	defer close(stop)
-	go func() {
-		select {
-		case <-ctx.Done():
-			_ = conn.Close() // unblocks the read below; v.drop() clears it after
-		case <-stop:
-		}
-	}()
-
-	// A session that ends early (barge-in, vendor error, write failure) leaves
-	// frames we never read on the shared connection. Reusing it would feed the
-	// next clause the previous session's events — a stale SessionFinish reads as
-	// "spoke nothing", so the reply goes silent. Only a clean finish keeps the
-	// connection warm; every other exit drops it and the next call reconnects.
-	finished := false
-	defer func() {
-		if !finished {
-			v.drop()
-		}
-	}()
-
-	sessionID := newUUID()
-	start, _ := json.Marshal(map[string]any{
-		"event": volcEventStartSession,
-		"user":  map[string]any{"uid": "realtimify"},
-		"req_params": map[string]any{
-			"speaker":      speaker,
-			"audio_params": map[string]any{"format": "pcm", "sample_rate": rate},
-		},
-	})
-	if err := conn.WriteMessage(websocket.BinaryMessage,
-		volcFrame(volcMsgFullClient, volcFlagWithEvent, volcEventStartSession, sessionID, start)); err != nil {
-		v.drop()
-		return err
-	}
-
-	// Text is only accepted once the session is open, and as a TaskRequest:
-	// the same field inside StartSession is ignored and the session ends empty.
-	task, _ := json.Marshal(map[string]any{
-		"event":      volcEventTaskRequest,
-		"req_params": map[string]any{"text": text},
-	})
-	sent := false
-	for {
-		// A vendor that stops answering must not hold v.mu for the rest of the
-		// process; the barge-in goroutine only unblocks us on cancellation.
-		_ = conn.SetReadDeadline(time.Now().Add(volcTTSIdleTimeout))
-		_, data, err := conn.ReadMessage()
-		if err != nil {
-			v.drop()
-			if ctx.Err() != nil {
-				return ctx.Err()
-			}
-			return err
-		}
-		msg, err := parseVolcMessage(data)
-		if err != nil {
-			v.drop()
-			return err
-		}
-		if msg.sessionID != "" && msg.sessionID != sessionID {
-			// Frames of another session cannot describe ours.
-			continue
-		}
-		if os.Getenv("VOLC_TRACE") != "" {
-			fmt.Fprintf(os.Stderr, "frame type=%b flags=%b event=%d len=%d %s\n", msg.msgType, msg.flags, msg.event, len(msg.payload), string(msg.payload[:min(len(msg.payload), 300)]))
-		}
-		if msg.msgType == volcMsgError {
-			v.drop()
-			return fmt.Errorf("realtimify: volcengine tts error %d: %s", msg.errorCode, string(msg.payload))
-		}
-		switch msg.event {
-		case volcEventConnectionFail, volcEventSessionFail:
-			v.drop()
-			return fmt.Errorf("realtimify: volcengine tts session failed: %s", string(msg.payload))
-		case volcEventSessionStart:
-			if sent {
-				continue
-			}
-			sent = true
-			if err := conn.WriteMessage(websocket.BinaryMessage,
-				volcFrame(volcMsgFullClient, volcFlagWithEvent, volcEventTaskRequest, sessionID, task)); err != nil {
-				v.drop()
-				return err
-			}
-			if err := conn.WriteMessage(websocket.BinaryMessage,
-				volcFrame(volcMsgFullClient, volcFlagWithEvent, volcEventFinishSession, sessionID, []byte("{}"))); err != nil {
-				v.drop()
-				return err
-			}
-		case volcEventTTSResponse:
-			if len(msg.payload) > 0 && onPCM != nil {
-				if err := onPCM(msg.payload); err != nil {
-					// Barge-in: cancel the session so the vendor stops billing it.
-					_ = conn.WriteMessage(websocket.BinaryMessage,
-						volcFrame(volcMsgFullClient, volcFlagWithEvent, volcEventCancelSession, sessionID, []byte("{}")))
-					return err
-				}
-			}
-		case volcEventSessionFinish:
-			if os.Getenv("VOLC_TRACE") != "" {
-				fmt.Fprintf(os.Stderr, "volc tts session finish: %s\n", string(msg.payload))
-			}
-			finished = true
-			return nil
-		case volcEventSessionCancel:
-			return errors.New("realtimify: volcengine tts session was cancelled")
-		}
-	}
+	return openBidirSession(ctx, &v.conn, cfg, opts, onPCM)
 }
 
-func (v *VolcTTS) dial(ctx context.Context) (*websocket.Conn, error) {
-	if v.conn != nil {
-		return v.conn, nil
-	}
+func (v *VolcTTS) config() bidirTTSConfig {
 	endpoint := v.Endpoint
 	if endpoint == "" {
 		endpoint = volcTTSEndpoint
@@ -356,66 +221,20 @@ func (v *VolcTTS) dial(ctx context.Context) (*websocket.Conn, error) {
 	if resource == "" {
 		resource = "seed-tts-2.0"
 	}
-	header := http.Header{}
-	header.Set("X-Api-App-Id", v.AppID)
-	header.Set("X-Api-Access-Key", v.AccessKey)
-	header.Set("X-Api-Resource-Id", resource)
-	header.Set("X-Api-Connect-Id", newUUID())
-
-	conn, resp, err := newVendorDialer().DialContext(ctx, endpoint, header)
-	if err != nil {
-		detail := ""
-		if resp != nil {
-			detail = fmt.Sprintf(" (%d %s)", resp.StatusCode, resp.Header.Get("X-Tt-Logid"))
-		}
-		return nil, fmt.Errorf("realtimify: dial volcengine tts: %w%s", err, detail)
-	}
-	// Connection-scope handshake first; every later frame belongs to a session.
-	if err := conn.WriteMessage(websocket.BinaryMessage,
-		volcFrame(volcMsgFullClient, volcFlagWithEvent, volcEventStartConnection, "", []byte("{}"))); err != nil {
-		_ = conn.Close()
-		return nil, err
-	}
-	_ = conn.SetReadDeadline(time.Now().Add(10 * time.Second))
-	for {
-		_, data, err := conn.ReadMessage()
-		if err != nil {
-			_ = conn.Close()
-			return nil, err
-		}
-		msg, err := parseVolcMessage(data)
-		if err != nil {
-			_ = conn.Close()
-			return nil, err
-		}
-		if msg.event == volcEventConnectionStart {
-			break
-		}
-		if msg.msgType == volcMsgError || msg.event == volcEventConnectionFail {
-			_ = conn.Close()
-			return nil, fmt.Errorf("realtimify: volcengine tts handshake: %s", string(msg.payload))
-		}
-	}
-	_ = conn.SetReadDeadline(time.Time{})
-	v.conn = conn
-	return conn, nil
-}
-
-// drop forgets a connection that may be mid-frame; the next call reconnects.
-func (v *VolcTTS) drop() {
-	if v.conn != nil {
-		_ = v.conn.Close()
-		v.conn = nil
+	headers := http.Header{}
+	headers.Set("X-Api-App-Id", v.AppID)
+	headers.Set("X-Api-Access-Key", v.AccessKey)
+	headers.Set("X-Api-Resource-Id", resource)
+	return bidirTTSConfig{
+		label:    "volcengine",
+		endpoint: endpoint,
+		headers:  headers,
+		speaker:  v.Voice,
 	}
 }
 
 // Close releases the warm connection.
-func (v *VolcTTS) Close() error {
-	v.mu.Lock()
-	defer v.mu.Unlock()
-	v.drop()
-	return nil
-}
+func (v *VolcTTS) Close() error { return v.conn.close() }
 
 // newUUID returns a random RFC 4122 version 4 id — the vendor uses it for
 // request/connect tracing.

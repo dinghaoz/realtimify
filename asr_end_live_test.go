@@ -31,7 +31,7 @@ func TestLiveBytePlusEndsTheUtteranceByItself(t *testing.T) {
 	const line = "今天晚上我们一起去吃饭吧"
 	var speech []byte
 	tts := &BytePlusTTS{APIKey: key, Speaker: liveVoice}
-	require.NoError(t, tts.Speak(ctx, line, TTSOptions{Voice: liveVoice, SampleRate: 16000},
+	require.NoError(t, SpeakText(ctx, tts, line, TTSOptions{Voice: liveVoice, SampleRate: 16000},
 		func(pcm []byte) error {
 			speech = append(speech, pcm...)
 			return nil

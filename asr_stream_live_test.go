@@ -36,7 +36,7 @@ func TestLiveBytePlusStreamAfterDefinite(t *testing.T) {
 	tts := &BytePlusTTS{APIKey: key, Speaker: liveVoice}
 	synth := func(text string) []byte {
 		var pcm []byte
-		require.NoError(t, tts.Speak(ctx, text, TTSOptions{Voice: liveVoice, SampleRate: 16000},
+		require.NoError(t, SpeakText(ctx, tts, text, TTSOptions{Voice: liveVoice, SampleRate: 16000},
 			func(b []byte) error { pcm = append(pcm, b...); return nil }))
 		require.Greater(t, len(pcm), 6400)
 		return pcm

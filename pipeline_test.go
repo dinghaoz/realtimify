@@ -5,7 +5,6 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"errors"
-	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -73,14 +72,13 @@ func TestSentenceBufferKeepsCommaClausesTogether(t *testing.T) {
 	require.Empty(t, b.flush())
 }
 
-func TestSentenceBufferDefaultMaxClauseRunesKeepsEnglishSentencesWhole(t *testing.T) {
-	// English sentences run well past 40 runes. A default cap that small cut
-	// them mid-sentence, and every cut is a separate TTS request, so the
-	// listener heard a full stop in the middle of the sentence.
+func TestSentenceBufferDefaultMaxCaptionRunesKeepsEnglishSentencesWhole(t *testing.T) {
+	// The caption cap must not cut English sentences at 40 runes (an old
+	// default did, which also used to force one TTS request per piece).
 	p := NewPipeline(Config{})
 	reply := "To broaden your matches, we could open up your work mode to include fully remote or on-site roles instead of just hybrid, or expand your location beyond Beijing. You could also add more skills or tech stack tools you know, or even consider contract roles alongside full-time. Let me know if you would like to adjust any of those!"
 	var b sentenceBuffer
-	got := b.push(reply, p.cfg.MaxClauseRunes)
+	got := b.push(reply, p.cfg.MaxCaptionRunes)
 	require.Equal(t, []string{
 		"To broaden your matches, we could open up your work mode to include fully remote or on-site roles instead of just hybrid, or expand your location beyond Beijing.",
 		" You could also add more skills or tech stack tools you know, or even consider contract roles alongside full-time.",
@@ -109,9 +107,8 @@ func TestPipelineAssistantTranscriptionPreservesClauseSpacing(t *testing.T) {
 		"Does that look good to post?",
 	}
 	require.Equal(t, reply, strings.Join(fragments, ""))
-	var spoken []string
-	tts := &fakeTTS{onSpeak: func(text string) { spoken = append(spoken, text) }}
-	p := NewPipeline(Config{LLM: &fakeLLM{fragments: fragments}, TTS: tts, MaxClauseRunes: 20})
+	tts := &fakeTTS{}
+	p := NewPipeline(Config{LLM: &fakeLLM{fragments: fragments}, TTS: tts, MaxCaptionRunes: 20})
 	sink := &recordingSink{}
 
 	require.NoError(t, p.Respond(context.Background(), "hello", sink))
@@ -120,24 +117,29 @@ func TestPipelineAssistantTranscriptionPreservesClauseSpacing(t *testing.T) {
 	// reply exactly: spaces after punctuation and between the words a max-rune
 	// split separated.
 	require.Equal(t, reply, strings.Join(sink.assistantText, ""))
-	// TTS still receives trimmed clauses, never whitespace-only fragments.
-	require.NotEmpty(t, spoken)
-	for _, clause := range spoken {
-		require.NotEmpty(t, clause)
-		require.Equal(t, strings.TrimSpace(clause), clause)
-	}
+	// TTS is not a caption consumer: it gets the raw LLM fragments in one
+	// session, never the caption-sized slices, so the vendor can segment the
+	// sentence itself and keep intonation continuous.
+	require.Equal(t, 1, tts.sessions)
+	require.Equal(t, fragments, tts.writes)
+	require.Equal(t, reply, strings.Join(tts.writes, ""))
 }
 
-func TestPipelineRespondStreamsClauseByClause(t *testing.T) {
+func TestPipelineRespondStreamsReplyInOneTTSSession(t *testing.T) {
 	llm := &fakeLLM{fragments: []string{"第一句话。", "第二句", "话！"}}
-	var spoken []string
-	tts := &fakeTTS{onSpeak: func(text string) { spoken = append(spoken, text) }}
+	tts := &fakeTTS{}
 	p := NewPipeline(Config{LLM: llm, TTS: tts})
 	sink := &recordingSink{}
 
 	require.NoError(t, p.Respond(context.Background(), "你好", sink))
 
-	require.Equal(t, []string{"第一句话。", "第二句话！"}, spoken)
+	// Every fragment of the reply goes into one streaming session, and the
+	// session is finished once; opening one per sentence is what inserted a
+	// full stop between clauses.
+	require.Equal(t, 1, tts.sessions)
+	require.Equal(t, []string{"第一句话。", "第二句", "话！"}, tts.writes)
+	require.Equal(t, 1, tts.finishes)
+	require.Equal(t, 0, tts.closes)
 	require.Equal(t, []string{"第一句话。", "第二句话！"}, sink.assistantText)
 	require.True(t, sink.turnComplete)
 	require.Equal(t, 1, len(sink.usageFrames))
@@ -186,10 +188,13 @@ func TestPipelineBargeInStopsAudio(t *testing.T) {
 	err := p.Respond(ctx, "你好", sink)
 	require.ErrorIs(t, err, context.Canceled)
 	require.Len(t, sink.audio, 1, "no audio may follow the interruption")
+	require.Equal(t, 1, tts.sessions)
+	require.Equal(t, 0, tts.finishes, "an interrupted reply must not be finished as if complete")
+	require.Equal(t, 1, tts.closes, "an interrupted reply aborts its vendor session")
 }
 
-func TestPipelineStopsWhenTheSpeechWorkerFails(t *testing.T) {
-	tts := &fakeTTS{err: errors.New("tts down")}
+func TestPipelineStopsWhenTTSOpenFails(t *testing.T) {
+	tts := &fakeTTS{openErr: errors.New("tts down")}
 	// The model keeps streaming until the worker cancels it, so the second
 	// clause is never transcribed.
 	llm := &interruptibleLLM{block: true, first: "第一句话。", spoken: make(chan struct{}), next: []string{"第二句话。"}}
@@ -206,41 +211,30 @@ func TestPipelineStopsWhenTheSpeechWorkerFails(t *testing.T) {
 	}, p.history)
 }
 
-// TestPipelineStreamsLLMWhileTTSIsBusy: a blocked TTS call must not stop the
-// LLM stream from finishing; otherwise every clause waits for the previous
-// one's synthesis before the next one even exists.
-func TestPipelineStreamsLLMWhileTTSIsBusy(t *testing.T) {
-	started := make(chan string, 2)
-	release := make(chan struct{})
-	tts := &fakeTTS{onSpeak: func(text string) {
-		started <- text
-		if text == "第一句话。" {
-			<-release
-		}
-	}}
-	llm := &signallingLLM{
-		fragments: []string{"第一句话。", "第二句话。"},
-		streamed:  make(chan struct{}),
+// TestPipelineStreamsEveryFragmentIntoOneTTSSession is the guardrail against
+// regressing to one TTS request per clause: the LLM's raw fragment stream must
+// be written into a single session per reply, so the vendor — not the pipeline
+// — chooses sentence boundaries and keeps prosody continuous across the answer.
+func TestPipelineStreamsEveryFragmentIntoOneTTSSession(t *testing.T) {
+	fragments := []string{
+		"To broaden your matches, ",
+		"we could open up your work mode to include fully remote roles ",
+		"instead of just hybrid. ",
+		"You could also add more skills, ",
+		"or consider contract roles alongside full-time!",
 	}
-	p := NewPipeline(Config{LLM: llm, TTS: tts})
+	tts := &fakeTTS{}
+	p := NewPipeline(Config{LLM: &fakeLLM{fragments: fragments}, TTS: tts})
 	sink := &recordingSink{}
-	done := make(chan error, 1)
-	go func() { done <- p.Respond(context.Background(), "你好", sink) }()
 
-	select {
-	case <-llm.streamed:
-	case <-time.After(time.Second):
-		t.Fatal("LLM stream waited for the busy TTS worker")
-	}
-	select {
-	case first := <-started:
-		require.Equal(t, "第一句话。", first)
-	case <-time.After(time.Second):
-		t.Fatal("TTS never started")
-	}
-	close(release)
-	require.NoError(t, <-done)
-	require.Equal(t, []string{"第一句话。", "第二句话。"}, sink.assistantText)
+	require.NoError(t, p.Respond(context.Background(), "hello", sink))
+
+	require.Equal(t, 1, tts.sessions, "one reply must use exactly one TTS session")
+	require.Equal(t, fragments, tts.writes, "the raw fragments stream into that session")
+	require.Equal(t, strings.Join(fragments, ""), strings.Join(tts.writes, ""))
+	require.Equal(t, 1, tts.finishes, "Finish is sent once after the last fragment")
+	require.Equal(t, 0, tts.closes, "a successful reply is finished, not aborted")
+	require.Equal(t, strings.Join(fragments, ""), strings.Join(sink.assistantText, ""))
 }
 
 func TestPipelineTranscriptionDeltas(t *testing.T) {
@@ -511,82 +505,6 @@ func TestBytePlusASREndWindowRequest(t *testing.T) {
 	}
 }
 
-func TestBytePlusTTSSpeak(t *testing.T) {
-	var gotPath string
-	var gotBody map[string]any
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		gotPath = r.URL.Path
-		require.Equal(t, "test-key", r.Header.Get("x-api-key"))
-		require.Equal(t, bytePlusTTSEndpoint, r.Header.Get("X-Api-Resource-Id"))
-		require.NoError(t, json.NewDecoder(r.Body).Decode(&gotBody))
-		// Two documents, like the real endpoint: the decoder must read them in
-		// sequence rather than parse one blob.
-		_, _ = io.WriteString(w, `{"code":0,"message":"","data":"AQID"}`)
-		_, _ = io.WriteString(w, `{"code":0,"message":"","data":"BAUG"}`)
-		// The real endpoint ends the stream with this document.
-		_, _ = io.WriteString(w, `{"code":20000000,"message":"OK"}`)
-	}))
-	t.Cleanup(srv.Close)
-
-	tts := &BytePlusTTS{APIKey: "test-key", URL: srv.URL, Speaker: "voice"}
-	var frames [][]byte
-	require.NoError(t, tts.Speak(context.Background(), "你好。", TTSOptions{}, func(pcm []byte) error {
-		frames = append(frames, append([]byte(nil), pcm...))
-		return nil
-	}))
-
-	require.Equal(t, "/", gotPath)
-	require.Equal(t, [][]byte{{1, 2, 3}, {4, 5, 6}}, frames)
-	params := gotBody["req_params"].(map[string]any)
-	require.Equal(t, "你好。", params["text"])
-	require.Equal(t, "voice", params["speaker"])
-	audio := params["audio_params"].(map[string]any)
-	require.Equal(t, "pcm", audio["format"])
-	require.Equal(t, float64(OutputSampleRate), audio["sample_rate"])
-}
-
-// TestBytePlusTTSOptionOverrides pins the layering: per-call options win over
-// the provider defaults, and the provider defaults win over the vendor default.
-func TestBytePlusTTSOptionOverrides(t *testing.T) {
-	var gotBody map[string]any
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		require.NoError(t, json.NewDecoder(r.Body).Decode(&gotBody))
-		_, _ = io.WriteString(w, `{"code":20000000,"message":"OK"}`)
-	}))
-	t.Cleanup(srv.Close)
-
-	tts := &BytePlusTTS{APIKey: "k", URL: srv.URL, Speaker: "provider-voice", Language: "en"}
-	require.NoError(t, tts.Speak(context.Background(), "hi", TTSOptions{Voice: "call-voice", Language: "zh", Model: "m"}, func([]byte) error {
-		return nil
-	}))
-
-	params := gotBody["req_params"].(map[string]any)
-	require.Equal(t, "call-voice", params["speaker"])
-	require.Equal(t, "zh", params["language"])
-	require.Equal(t, "m", params["model"])
-
-	// No per-call options: the provider's own values apply.
-	require.NoError(t, tts.Speak(context.Background(), "hi", TTSOptions{}, func([]byte) error {
-		return nil
-	}))
-	params = gotBody["req_params"].(map[string]any)
-	require.Equal(t, "provider-voice", params["speaker"])
-	require.Equal(t, "en", params["language"])
-	require.NotContains(t, params, "model")
-}
-
-func TestBytePlusTTSErrorChunk(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		_, _ = io.WriteString(w, `{"code":0,"data":"AQID"}`)
-		_, _ = io.WriteString(w, `{"code":55000000,"message":"quota exceeded"}`)
-	}))
-	t.Cleanup(srv.Close)
-
-	tts := &BytePlusTTS{APIKey: "k", URL: srv.URL}
-	err := tts.Speak(context.Background(), "你好", TTSOptions{}, func([]byte) error { return nil })
-	require.ErrorContains(t, err, "quota exceeded")
-}
-
 // interruptibleLLM streams one clause and then blocks until its context dies,
 // like a reply that is talked over.
 type interruptibleLLM struct {
@@ -624,7 +542,7 @@ func (l *interruptibleLLM) Stream(ctx context.Context, req LLMRequest, onText fu
 // the caller hears the sentence it just interrupted, and its own answer comes
 // a minute later.
 func TestPipelineRecordsABargedInTurn(t *testing.T) {
-	const firstClause = "北京的冬天很冷，记得多穿点衣服，"
+	const firstClause = "北京的冬天很冷，记得多穿点衣服。"
 	llm := &interruptibleLLM{block: true, first: firstClause, spoken: make(chan struct{}), next: []string{"今天是星期三。"}}
 	p := NewPipeline(Config{LLM: llm})
 	sink := &recordingSink{}
@@ -661,21 +579,6 @@ func TestPipelineDropsABargedInTurnThatSaidNothing(t *testing.T) {
 	cancel()
 	require.ErrorIs(t, p.Respond(ctx, "介绍一下北京的冬天", sink), context.Canceled)
 	require.Len(t, p.history, 1, "nothing was said, so there is no assistant turn")
-}
-
-// TestBytePlusTTSTruncatedStreamIsAnError: a response that ends between JSON
-// documents without the finish code was cut short; reporting success would
-// truncate the clause silently.
-func TestBytePlusTTSTruncatedStreamIsAnError(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		_, _ = io.WriteString(w, `{"code":0,"data":"AQID"}`)
-		// No finish document: the connection simply ends.
-	}))
-	t.Cleanup(srv.Close)
-
-	tts := &BytePlusTTS{APIKey: "k", URL: srv.URL}
-	err := tts.Speak(context.Background(), "你好", TTSOptions{}, func([]byte) error { return nil })
-	require.ErrorContains(t, err, "without a finish document")
 }
 
 // TestPipelineFillsMissingToolResultIDs: Gemini clients are not required to
@@ -1198,8 +1101,12 @@ func TestPipelineCloseClosesTheTTS(t *testing.T) {
 
 type closeTTS struct{ closed bool }
 
-func (c *closeTTS) Speak(context.Context, string, TTSOptions, func([]byte) error) error { return nil }
-func (c *closeTTS) Close() error                                                        { c.closed = true; return nil }
+func (c *closeTTS) Open(context.Context, TTSOptions, func([]byte) error) (TTSSession, error) {
+	return c, nil
+}
+func (c *closeTTS) Write(string) error { return nil }
+func (c *closeTTS) Finish() error      { return nil }
+func (c *closeTTS) Close() error       { c.closed = true; return nil }
 
 // --- fakes ---
 
@@ -1342,20 +1249,79 @@ func (f *fakeLLM) Stream(_ context.Context, req LLMRequest, onText func(string) 
 }
 
 type fakeTTS struct {
-	onSpeak  func(text string)
-	err      error
+	onSpeak   func(text string)
+	openErr   error
+	writeErr  error
+	finishErr error
+
+	mu       sync.Mutex
+	sessions int
+	writes   []string
+	finishes int
+	closes   int
 	lastOpts TTSOptions
 }
 
-func (f *fakeTTS) Speak(_ context.Context, text string, opts TTSOptions, onPCM func([]byte) error) error {
+func (f *fakeTTS) Open(_ context.Context, opts TTSOptions, onPCM func([]byte) error) (TTSSession, error) {
+	f.mu.Lock()
+	f.sessions++
 	f.lastOpts = opts
-	if f.onSpeak != nil {
-		f.onSpeak(text)
+	f.mu.Unlock()
+	if f.openErr != nil {
+		return nil, f.openErr
 	}
-	if f.err != nil {
-		return f.err
+	return &fakeTTSSession{owner: f, onPCM: onPCM}, nil
+}
+
+type fakeTTSSession struct {
+	owner  *fakeTTS
+	onPCM  func([]byte) error
+	mu     sync.Mutex
+	closed bool
+}
+
+func (s *fakeTTSSession) Write(text string) error {
+	s.mu.Lock()
+	closed := s.closed
+	s.mu.Unlock()
+	if closed {
+		return errors.New("fake tts session is closed")
 	}
-	return onPCM([]byte{0, 0})
+	s.owner.mu.Lock()
+	s.owner.writes = append(s.owner.writes, text)
+	s.owner.mu.Unlock()
+	if s.owner.onSpeak != nil {
+		s.owner.onSpeak(text)
+	}
+	if s.owner.writeErr != nil {
+		return s.owner.writeErr
+	}
+	if s.onPCM != nil {
+		return s.onPCM([]byte{0, 0})
+	}
+	return nil
+}
+
+func (s *fakeTTSSession) Finish() error {
+	s.owner.mu.Lock()
+	s.owner.finishes++
+	err := s.owner.finishErr
+	s.owner.mu.Unlock()
+	return err
+}
+
+func (s *fakeTTSSession) Close() error {
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return nil
+	}
+	s.closed = true
+	s.mu.Unlock()
+	s.owner.mu.Lock()
+	s.owner.closes++
+	s.owner.mu.Unlock()
+	return nil
 }
 
 type fakeASRFactory struct {

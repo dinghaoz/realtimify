@@ -7,7 +7,6 @@ import (
 	"io"
 	"strings"
 	"sync"
-	"time"
 	"unicode"
 	"unicode/utf8"
 )
@@ -53,19 +52,15 @@ type asrTurn struct {
 
 func (t *asrTurn) finish() { t.once.Do(func() { close(t.done) }) }
 
-// defaultMaxClauseRunes is the fallback cut cap for a run without a sentence
-// stop. Sentence stops still cut immediately; this only bounds latency for
-// unpunctuated text.
-const defaultMaxClauseRunes = 200
+// defaultMaxCaptionRunes is the caption delta cap for a run without a sentence
+// stop. It only shapes AssistantTranscription frames; TTS receives the raw LLM
+// stream and the vendor owns sentence segmentation.
+const defaultMaxCaptionRunes = 200
 
 // NewPipeline builds a pipeline from its configuration.
 func NewPipeline(cfg Config) *Pipeline {
-	if cfg.MaxClauseRunes <= 0 {
-		// One clause is one TTS request, and the vendor ends each request with
-		// sentence-final intonation. A cut mid-sentence (maxRunes reached
-		// before a sentence stop) is therefore audible as a full stop, so the
-		// cap has to be larger than a normal English sentence (~160 runes).
-		cfg.MaxClauseRunes = defaultMaxClauseRunes
+	if cfg.MaxCaptionRunes <= 0 {
+		cfg.MaxCaptionRunes = defaultMaxCaptionRunes
 	}
 	return &Pipeline{cfg: cfg}
 }
@@ -277,9 +272,9 @@ func (p *Pipeline) reportTranscriptLocked(ctx context.Context, turn *asrTurn, si
 	return sink.UserTranscription(ctx, text, false)
 }
 
-// Respond produces one assistant turn: text LLM → sentence split → TTS.
-// Audio is emitted clause by clause, so the first sound does not wait for the
-// whole reply.
+// Respond produces one assistant turn: text LLM → streaming TTS. The whole
+// reply is written into one TTS session so the vendor keeps prosody continuous;
+// captions are still cut into sentence-sized deltas for the client.
 func (p *Pipeline) Respond(ctx context.Context, userText string, sink Sink) error {
 	p.mu.Lock()
 	// The caller can speak again while a tool call is open (or while the client
@@ -483,118 +478,111 @@ func (p *Pipeline) generate(ctx context.Context, req LLMRequest, sink Sink) erro
 	var buffered sentenceBuffer
 	var spoken strings.Builder
 
-	// Captions are emitted as soon as the clause is cut, while audio synthesis
-	// runs on a bounded worker queue. That lets the LLM stream keep producing
-	// the next clause while the vendor is still processing the previous one.
-	// A mutex serializes the sink calls because the callback and the worker
-	// now both write to the same sink.
+	// Captions are emitted as sentence-sized deltas while the LLM streams;
+	// audio is synthesized by the single streaming TTS session below. A mutex
+	// serializes sink calls because the LLM callback and the session's audio
+	// reader both write to the sink.
 	var sinkMu sync.Mutex
-	transcribe := func(clause string) error {
-		if clause == "" {
+	transcribe := func(text string) error {
+		if text == "" {
 			return nil
 		}
-		// Keep the original whitespace in the caption stream: clauses are cut
-		// between words and after punctuation, and trimming each one before
-		// emitting it would concatenate them without the spaces ("NewYork",
-		// "month.And"). Only the vendor TTS call gets the trimmed text.
+		// Keep the original whitespace in the caption stream: sentences are cut
+		// after punctuation, and trimming each one before emitting it would
+		// concatenate them without the spaces ("NewYork", "month.And").
 		sinkMu.Lock()
-		err := sink.AssistantTranscription(ctx, clause)
+		err := sink.AssistantTranscription(ctx, text)
 		sinkMu.Unlock()
 		if err != nil {
 			return err
 		}
-		spoken.WriteString(clause)
+		spoken.WriteString(text)
 		return nil
 	}
 
-	const speechQueueSize = 16
 	streamCtx, cancelStream := context.WithCancel(ctx)
 	defer cancelStream()
-	clauses := make(chan string, speechQueueSize)
-	workerDone := make(chan struct{})
-	var workerErr error
-	go func() {
-		defer close(workerDone)
-		for {
-			if err := ctx.Err(); err != nil {
-				workerErr = err
-				return
-			}
-			select {
-			case <-ctx.Done():
-				workerErr = ctx.Err()
-				return
-			case text, ok := <-clauses:
-				if !ok {
-					return
-				}
-				if err := ctx.Err(); err != nil {
-					workerErr = err
-					return
-				}
-				started := time.Now()
-				var bytes int
-				err := p.cfg.TTS.Speak(ctx, text, p.cfg.TTSOptions, func(pcm []byte) error {
-					bytes += len(pcm)
-					sinkMu.Lock()
-					err := sink.Audio(ctx, pcm)
-					sinkMu.Unlock()
-					return err
-				})
-				tracef("speak %q bytes=%d err=%v in %s", text, bytes, err, time.Since(started).Round(time.Millisecond))
-				if err != nil {
-					workerErr = err
-					cancelStream()
-					return
-				}
-			}
+
+	var (
+		ttsSession TTSSession
+		openTried  bool
+		openErr    error
+		audioErrMu sync.Mutex
+		audioErr   error
+	)
+	onPCM := func(pcm []byte) error {
+		if err := streamCtx.Err(); err != nil {
+			return err
 		}
-	}()
-	enqueue := func(text string) error {
-		select {
-		case clauses <- text:
-			return nil
-		case <-workerDone:
-			if workerErr != nil {
-				return workerErr
+		sinkMu.Lock()
+		err := sink.Audio(ctx, pcm)
+		sinkMu.Unlock()
+		if err != nil {
+			audioErrMu.Lock()
+			if audioErr == nil {
+				audioErr = err
 			}
-			if err := ctx.Err(); err != nil {
-				return err
-			}
-			return errors.New("realtimify: speech worker stopped before the reply ended")
+			audioErrMu.Unlock()
+			cancelStream()
 		}
+		return err
 	}
-	emit := func(clause string) error {
-		if err := ctx.Err(); err != nil {
-			return err
+	ensureTTS := func() (TTSSession, error) {
+		if p.cfg.TTS == nil {
+			return nil, nil
 		}
-		if err := transcribe(clause); err != nil {
-			return err
+		if !openTried {
+			openTried = true
+			ttsSession, openErr = p.cfg.TTS.Open(streamCtx, p.cfg.TTSOptions, onPCM)
 		}
-		text := strings.TrimSpace(clause)
-		if text == "" || p.cfg.TTS == nil {
-			return nil
-		}
-		return enqueue(text)
+		return ttsSession, openErr
 	}
 
 	res, err := p.cfg.LLM.Stream(streamCtx, req, func(fragment string) error {
-		for _, clause := range buffered.push(fragment, p.cfg.MaxClauseRunes) {
-			if err := emit(clause); err != nil {
+		if err := streamCtx.Err(); err != nil {
+			return err
+		}
+		if fragment == "" {
+			return nil
+		}
+		// Captions stay sentence-sized and whitespace-preserving.
+		for _, clause := range buffered.push(fragment, p.cfg.MaxCaptionRunes) {
+			if err := transcribe(clause); err != nil {
 				return err
 			}
 		}
-		return nil
+		if p.cfg.TTS == nil {
+			return nil
+		}
+		session, err := ensureTTS()
+		if err != nil {
+			return err
+		}
+		// Every fragment of the reply goes into the same session; the vendor
+		// cuts sentences itself and keeps intonation continuous. Never open a
+		// second session per sentence — that is the inserted-period bug.
+		return session.Write(fragment)
 	})
 	if err == nil {
 		if rest := buffered.flush(); rest != "" {
-			err = emit(rest)
+			err = transcribe(rest)
 		}
 	}
-	close(clauses)
-	<-workerDone
-	if workerErr != nil {
-		err = workerErr
+	if ttsSession != nil {
+		if err != nil {
+			// The reply was cut short (barge-in, LLM or sink failure). Abort
+			// the vendor session instead of flushing a partial sentence as if
+			// it were the end of the reply.
+			_ = ttsSession.Close()
+		} else if finishErr := ttsSession.Finish(); finishErr != nil {
+			err = finishErr
+		}
+	}
+	audioErrMu.Lock()
+	aErr := audioErr
+	audioErrMu.Unlock()
+	if err != nil && aErr != nil {
+		err = aErr
 	}
 	if err != nil {
 		// Whatever reached the caller is part of the conversation, even when
@@ -674,9 +662,10 @@ func sameToolCalls(a, b []FunctionCall) bool {
 	return true
 }
 
-// sentenceBuffer turns a token stream into clauses that are worth a TTS call.
-// A sentence stop ends a clause; a long run without one is cut at the last
-// word boundary so speech starts early.
+// sentenceBuffer turns a token stream into caption-sized deltas (it never feeds
+// TTS, which takes the raw LLM fragment stream). A sentence stop ends a delta;
+// a long run without one is cut at the last word boundary so captions advance
+// while the reply streams.
 type sentenceBuffer struct {
 	b strings.Builder
 }
@@ -686,10 +675,8 @@ var hardStops = map[rune]bool{
 	'.': true, '!': true, '?': true, ';': true, '\n': true,
 }
 
-// softStops do not end a clause: the vendor synthesizes each TTS call as a
-// complete utterance, so cutting at a comma/colon drops the sentence-final
-// intonation in the middle of the sentence and the listener hears a full stop.
-// They are only remembered as a fallback cut point when maxRunes is reached.
+// softStops do not end a caption delta; they are only remembered as a fallback
+// cut point when maxRunes is reached.
 var softStops = map[rune]bool{'，': true, ',': true, '、': true, '：': true, ':': true}
 
 // push appends a fragment and returns every clause completed by it.

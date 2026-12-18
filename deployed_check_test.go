@@ -35,7 +35,7 @@ func TestDeployedAnswersAQuestionOvertakenByNoise(t *testing.T) {
 	defer cancel()
 	tts := &BytePlusTTS{APIKey: asrKey, Speaker: liveVoice}
 	var pcm []byte
-	require.NoError(t, tts.Speak(ctx, "北京有什么旅游景点？",
+	require.NoError(t, SpeakText(ctx, tts, "北京有什么旅游景点？",
 		TTSOptions{Voice: liveVoice, SampleRate: 16000}, func(b []byte) error {
 			pcm = append(pcm, b...)
 			return nil

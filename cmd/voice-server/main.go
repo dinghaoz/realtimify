@@ -38,19 +38,19 @@ func main() {
 		vad        = flag.Bool("vad", true, "detect utterance boundaries server-side (hands-free)")
 		verbose    = flag.Bool("v", false, "debug logging")
 
-		llmKey      = flag.String("llm-key", os.Getenv("VERTEX_API_KEY"), "Gemini API key; with -asr-key enables the live pipeline")
-		llmProject  = flag.String("llm-project", os.Getenv("VERTEX_PROJECT_ID"), "Vertex project id")
-		llmModel    = flag.String("llm-model", "gemini-2.5-flash", "text LLM model")
-		asrKey      = flag.String("asr-key", os.Getenv("BYTEPLUS_API_KEY"), "BytePlus Seed Speech API key (ASR + TTS)")
-		ttsKey      = flag.String("tts-key", "", "BytePlus TTS key; defaults to -asr-key")
-		voice       = flag.String("voice", "zh_female_vv_uranus_bigtts", "BytePlus voice type (音色)")
-		asrLanguage = flag.String("asr-language", "", "ASR language hint (empty = auto)")
-		ttsLanguage = flag.String("tts-language", "", "TTS language hint (empty = auto)")
-		ttsModel    = flag.String("tts-model", "", "TTS model (empty = account default)")
-		temperature = flag.Float64("temperature", 0.6, "LLM sampling temperature")
-		maxTokens   = flag.Int("max-tokens", 0, "LLM max output tokens (0 = provider default)")
-		clauseRunes = flag.Int("clause-runes", 200, "max runes per TTS clause before an early cut")
-		system      = flag.String("system", "你是一个实时语音助手。回答口语化、简短，最多两句话。", "fallback system instruction")
+		llmKey       = flag.String("llm-key", os.Getenv("VERTEX_API_KEY"), "Gemini API key; with -asr-key enables the live pipeline")
+		llmProject   = flag.String("llm-project", os.Getenv("VERTEX_PROJECT_ID"), "Vertex project id")
+		llmModel     = flag.String("llm-model", "gemini-2.5-flash", "text LLM model")
+		asrKey       = flag.String("asr-key", os.Getenv("BYTEPLUS_API_KEY"), "BytePlus Seed Speech API key (ASR + TTS)")
+		ttsKey       = flag.String("tts-key", "", "BytePlus TTS key; defaults to -asr-key")
+		voice        = flag.String("voice", "zh_female_vv_uranus_bigtts", "BytePlus voice type (音色)")
+		asrLanguage  = flag.String("asr-language", "", "ASR language hint (empty = auto)")
+		ttsLanguage  = flag.String("tts-language", "", "TTS language hint (empty = auto)")
+		ttsModel     = flag.String("tts-model", "", "TTS model (empty = account default)")
+		temperature  = flag.Float64("temperature", 0.6, "LLM sampling temperature")
+		maxTokens    = flag.Int("max-tokens", 0, "LLM max output tokens (0 = provider default)")
+		captionRunes = flag.Int("caption-runes", 200, "max runes per assistant transcription delta")
+		system       = flag.String("system", "你是一个实时语音助手。回答口语化、简短，最多两句话。", "fallback system instruction")
 
 		provider        = flag.String("provider", "gemini", "default backend bundle: gemini | doubao")
 		bingURL         = flag.String("bing-url", "https://cn.bing.com/search", "Bing endpoint for the demo web_search tool")
@@ -102,7 +102,7 @@ func main() {
 						Model: *llmModel, SystemInstruction: instruction,
 						Temperature: *temperature, MaxOutputTokens: *maxTokens,
 					},
-					Tools: tools, MaxClauseRunes: *clauseRunes,
+					Tools: tools, MaxCaptionRunes: *captionRunes,
 				}
 			},
 		}
@@ -124,7 +124,7 @@ func main() {
 						Model: *openaiModel, SystemInstruction: instruction,
 						Temperature: *temperature, MaxOutputTokens: *maxTokens,
 					},
-					Tools: tools, MaxClauseRunes: *clauseRunes,
+					Tools: tools, MaxCaptionRunes: *captionRunes,
 				}
 			},
 		}

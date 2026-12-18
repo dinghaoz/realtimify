@@ -40,7 +40,7 @@ func TestLiveServerVADAnswersWithoutActivityMarkers(t *testing.T) {
 			Temperature:       0.6,
 			MaxOutputTokens:   120,
 		},
-		MaxClauseRunes: 24,
+		MaxCaptionRunes: 24,
 	}
 	// Server logs stay on during the probe: an empty reply is either an empty
 	// commit or an engine failure, and the log says which.
@@ -57,7 +57,7 @@ func TestLiveServerVADAnswersWithoutActivityMarkers(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	var speech []byte
-	require.NoError(t, cfg.TTS.Speak(ctx, question, TTSOptions{Voice: liveVoice, SampleRate: 16000},
+	require.NoError(t, SpeakText(ctx, cfg.TTS, question, TTSOptions{Voice: liveVoice, SampleRate: 16000},
 		func(pcm []byte) error {
 			speech = append(speech, pcm...)
 			return nil

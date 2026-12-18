@@ -3,56 +3,290 @@ package realtimify
 import (
 	"context"
 	"encoding/json"
-	"fmt"
+	"errors"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
+	"strings"
+	"sync"
 	"testing"
+	"time"
 
+	"github.com/gorilla/websocket"
 	"github.com/stretchr/testify/require"
 )
 
-// captureSpeak runs one synthesis against a fake endpoint and returns the
-// request's req_params.
-func captureSpeak(t *testing.T, tts *BytePlusTTS, opts TTSOptions) map[string]any {
-	t.Helper()
-	var params map[string]any
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		var body struct {
-			ReqParams map[string]any `json:"req_params"`
-		}
-		require.NoError(t, json.NewDecoder(r.Body).Decode(&body))
-		params = body.ReqParams
-		_, _ = fmt.Fprint(w, `{"code":0,"data":"AAAA"}`, `{"code":20000000}`)
-	}))
-	t.Cleanup(srv.Close)
-	tts.URL = srv.URL
-	tts.APIKey = "k"
-
-	var pcm []byte
-	require.NoError(t, tts.Speak(context.Background(), "hello", opts, func(b []byte) error {
-		pcm = append(pcm, b...)
-		return nil
-	}))
-	require.NotEmpty(t, pcm)
-	return params
+// fakeBytePlusServer speaks the bidirectional BytePlus TTS protocol. It records
+// every frame so tests can assert the session shape, and streams one audio
+// chunk per TaskRequest plus a final chunk on FinishSession, the way the vendor
+// emits audio while text is still arriving.
+type fakeBytePlusServer struct {
+	mu          sync.Mutex
+	headers     []http.Header
+	reqParams   map[string]any
+	tasks       []string
+	events      []int32
+	failOnTask  error
+	closeOnTask bool
+	audioChunks [][]byte
 }
 
-func TestBytePlusTTSAppliesTheSpeechRate(t *testing.T) {
-	params := captureSpeak(t, &BytePlusTTS{SpeechRate: 60}, TTSOptions{})
+func (f *fakeBytePlusServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	upgrader := websocket.Upgrader{}
+	c, err := upgrader.Upgrade(w, r, nil)
+	if err != nil {
+		return
+	}
+	defer func() { _ = c.Close() }()
+
+	f.mu.Lock()
+	f.headers = append(f.headers, r.Header.Clone())
+	f.mu.Unlock()
+
+	var sid string
+	for {
+		_, data, err := c.ReadMessage()
+		if err != nil {
+			return
+		}
+		msg, err := parseVolcMessage(data)
+		if err != nil {
+			return
+		}
+		f.mu.Lock()
+		f.events = append(f.events, msg.event)
+		f.mu.Unlock()
+		switch msg.event {
+		case volcEventStartConnection:
+			if err := writeFakeTTSEvent(c, volcEventConnectionStart, "", nil); err != nil {
+				return
+			}
+		case volcEventStartSession:
+			sid = msg.sessionID
+			var body struct {
+				ReqParams map[string]any `json:"req_params"`
+			}
+			if err := json.Unmarshal(msg.payload, &body); err != nil {
+				return
+			}
+			f.mu.Lock()
+			f.reqParams = body.ReqParams
+			f.mu.Unlock()
+			if err := writeFakeTTSEvent(c, volcEventSessionStart, sid, nil); err != nil {
+				return
+			}
+		case volcEventTaskRequest:
+			var body struct {
+				ReqParams struct {
+					Text string `json:"text"`
+				} `json:"req_params"`
+			}
+			if err := json.Unmarshal(msg.payload, &body); err != nil {
+				return
+			}
+			f.mu.Lock()
+			f.tasks = append(f.tasks, body.ReqParams.Text)
+			failErr := f.failOnTask
+			closeOnTask := f.closeOnTask
+			f.mu.Unlock()
+			if closeOnTask {
+				return
+			}
+			if failErr != nil {
+				_ = c.WriteMessage(websocket.BinaryMessage, volcErrorFrame(45000001, failErr.Error()))
+				continue
+			}
+			chunk := append([]byte(nil), body.ReqParams.Text...)
+			f.mu.Lock()
+			f.audioChunks = append(f.audioChunks, chunk)
+			f.mu.Unlock()
+			if err := writeFakeTTSEvent(c, volcEventTTSResponse, sid, []byte{byte(len(body.ReqParams.Text))}); err != nil {
+				return
+			}
+		case volcEventFinishSession:
+			f.mu.Lock()
+			f.audioChunks = append(f.audioChunks, []byte("final"))
+			f.mu.Unlock()
+			if err := writeFakeTTSEvent(c, volcEventTTSResponse, sid, []byte{9}); err != nil {
+				return
+			}
+			if err := writeFakeTTSEvent(c, volcEventSessionFinish, sid, nil); err != nil {
+				return
+			}
+		case volcEventCancelSession:
+			_ = writeFakeTTSEvent(c, volcEventSessionCancel, sid, nil)
+		}
+	}
+}
+
+func (f *fakeBytePlusServer) snapshot() (headers []http.Header, reqParams map[string]any, tasks []string, events []int32) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	cp := func(m map[string]any) map[string]any {
+		if m == nil {
+			return nil
+		}
+		out := map[string]any{}
+		for k, v := range m {
+			out[k] = v
+		}
+		return out
+	}
+	return append([]http.Header(nil), f.headers...), cp(f.reqParams), append([]string(nil), f.tasks...), append([]int32(nil), f.events...)
+}
+
+func newFakeBytePlus(t *testing.T) (*fakeBytePlusServer, *BytePlusTTS) {
+	t.Helper()
+	f := &fakeBytePlusServer{}
+	ts := httptest.NewServer(f)
+	t.Cleanup(ts.Close)
+	return f, &BytePlusTTS{APIKey: "test-key", URL: "ws" + strings.TrimPrefix(ts.URL, "http"), Speaker: "voice"}
+}
+
+// TestBytePlusTTSStreamsFragmentsInOneSession is the protocol-level guardrail:
+// the whole reply is written as multiple TaskRequests in ONE StartSession, the
+// vendor may emit audio before FinishSession, and FinishSession is sent once at
+// the end. Opening a session per sentence is the inserted-full-stop bug.
+func TestBytePlusTTSStreamsFragmentsInOneSession(t *testing.T) {
+	f, tts := newFakeBytePlus(t)
+	defer func() { _ = tts.Close() }()
+
+	var got [][]byte
+	session, err := tts.Open(context.Background(), TTSOptions{}, func(pcm []byte) error {
+		got = append(got, append([]byte(nil), pcm...))
+		return nil
+	})
+	require.NoError(t, err)
+	require.NoError(t, session.Write("To broaden your matches, "))
+	// Audio for the first fragment must be deliverable while text is still
+	// streaming — before the sentence and the reply are complete.
+	require.Eventually(t, func() bool {
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		return len(got) == 1
+	}, 2*time.Second, 5*time.Millisecond)
+	require.NoError(t, session.Write("we could open up fully remote roles."))
+	require.NoError(t, session.Finish())
+
+	headers, reqParams, tasks, events := f.snapshot()
+	require.Len(t, headers, 1, "one connection")
+	require.Equal(t, "test-key", headers[0].Get("X-Api-Key"))
+	require.Equal(t, "seed-tts-2.0", headers[0].Get("X-Api-Resource-Id"))
+	require.NotEmpty(t, headers[0].Get("X-Api-Connect-Id"))
+	require.Equal(t, "voice", reqParams["speaker"])
+	audio := reqParams["audio_params"].(map[string]any)
+	require.Equal(t, "pcm", audio["format"])
+	require.Equal(t, float64(OutputSampleRate), audio["sample_rate"])
+	require.Equal(t, []string{"To broaden your matches, ", "we could open up fully remote roles."}, tasks)
+	require.Equal(t, []int32{
+		volcEventStartConnection,
+		volcEventStartSession,
+		volcEventTaskRequest,
+		volcEventTaskRequest,
+		volcEventFinishSession,
+	}, events)
+	require.Len(t, got, 3, "one chunk per TaskRequest plus the flush on Finish")
+	require.Equal(t, []byte{byte(len("To broaden your matches, "))}, got[0])
+	require.Equal(t, []byte{byte(len("we could open up fully remote roles."))}, got[1])
+	require.Equal(t, []byte{9}, got[2])
+}
+
+// TestBytePlusTTSOptionOverrides pins the layering: per-call options win over
+// the provider defaults, and the provider defaults win over the vendor default.
+func TestBytePlusTTSOptionOverrides(t *testing.T) {
+	f, tts := newFakeBytePlus(t)
+	defer func() { _ = tts.Close() }()
+	tts.Speaker = "provider-voice"
+	tts.Language = "en"
+	tts.SpeechRate = 60
+
+	require.NoError(t, SpeakText(context.Background(), tts, "hi",
+		TTSOptions{Voice: "call-voice", Language: "zh", Model: "m", SpeechRate: -20}, func([]byte) error { return nil }))
+	_, params, _, _ := f.snapshot()
+	require.Equal(t, "call-voice", params["speaker"])
+	require.Equal(t, "m", params["model"])
+	require.Equal(t, map[string]any{"explicit_language": "zh-cn"}, params["additions"])
 	audio := params["audio_params"].(map[string]any)
+	require.Equal(t, float64(-20), audio["speech_rate"])
+
+	// No per-call options: the provider's own values apply.
+	require.NoError(t, SpeakText(context.Background(), tts, "hi", TTSOptions{}, func([]byte) error { return nil }))
+	_, params, _, _ = f.snapshot()
+	require.Equal(t, "provider-voice", params["speaker"])
+	require.Equal(t, map[string]any{"explicit_language": "en"}, params["additions"])
+	require.NotContains(t, params, "model")
+	audio = params["audio_params"].(map[string]any)
 	require.Equal(t, float64(60), audio["speech_rate"])
 
-	// A per-call option wins over the client default.
-	params = captureSpeak(t, &BytePlusTTS{SpeechRate: 60}, TTSOptions{SpeechRate: -20})
+	// Default speech rate is omitted, not sent as 0.
+	f2, tts2 := newFakeBytePlus(t)
+	defer func() { _ = tts2.Close() }()
+	require.NoError(t, SpeakText(context.Background(), tts2, "hi", TTSOptions{}, func([]byte) error { return nil }))
+	_, params, _, _ = f2.snapshot()
 	audio = params["audio_params"].(map[string]any)
-	require.Equal(t, float64(-20), audio["speech_rate"])
+	require.NotContains(t, audio, "speech_rate")
 }
 
-// TestBytePlusTTSOmitsTheDefaultSpeechRate pins the absent field: the vendor's
-// natural pace is the missing parameter, not an explicit 0.
-func TestBytePlusTTSOmitsTheDefaultSpeechRate(t *testing.T) {
-	params := captureSpeak(t, &BytePlusTTS{}, TTSOptions{})
-	audio := params["audio_params"].(map[string]any)
-	require.NotContains(t, audio, "speech_rate")
-	require.Equal(t, "pcm", audio["format"])
+func TestBytePlusTTSRequiresAPIKey(t *testing.T) {
+	_, err := (&BytePlusTTS{}).Open(context.Background(), TTSOptions{}, func([]byte) error { return nil })
+	require.ErrorIs(t, err, errEmptyBytePlusKey)
+}
+
+// TestBytePlusTTSSurfacesVendorErrorDuringStream: an error frame arriving while
+// the text is streaming must surface from Finish (or Write), never be swallowed
+// as a clean empty reply.
+func TestBytePlusTTSSurfacesVendorErrorDuringStream(t *testing.T) {
+	f, tts := newFakeBytePlus(t)
+	defer func() { _ = tts.Close() }()
+	f.failOnTask = errors.New("quota exceeded")
+
+	session, err := tts.Open(context.Background(), TTSOptions{}, func([]byte) error { return nil })
+	require.NoError(t, err)
+	// Write may observe the asynchronously delivered error; either it or Finish
+	// must report it.
+	writeErr := session.Write("hello")
+	finishErr := session.Finish()
+	err = finishErr
+	if err == nil {
+		err = writeErr
+	}
+	require.Error(t, err)
+	require.ErrorContains(t, err, "45000001")
+	require.ErrorContains(t, err, "quota exceeded")
+}
+
+// TestBytePlusTTSTruncatedStreamIsAnError: a connection that closes between
+// TaskRequest and SessionFinish was cut short; reporting success would silently
+// truncate the reply.
+func TestBytePlusTTSTruncatedStreamIsAnError(t *testing.T) {
+	f, tts := newFakeBytePlus(t)
+	defer func() { _ = tts.Close() }()
+	f.closeOnTask = true
+
+	session, err := tts.Open(context.Background(), TTSOptions{}, func([]byte) error { return nil })
+	require.NoError(t, err)
+	writeErr := session.Write("hello")
+	finishErr := session.Finish()
+	err = finishErr
+	if err == nil {
+		err = writeErr
+	}
+	require.Error(t, err)
+}
+
+// TestTTSInterfaceHasNoOneShotSpeak guards the interface shape: a one-shot Speak
+// on TTS invites a caller to synthesize per sentence or per clause, which ends
+// each piece with sentence-final intonation and inserts an audible full stop
+// mid-sentence. Streaming is the only shape.
+func TestTTSInterfaceHasNoOneShotSpeak(t *testing.T) {
+	ttsType := reflect.TypeOf((*TTS)(nil)).Elem()
+	require.Equal(t, 1, ttsType.NumMethod(), "TTS must only expose Open")
+	require.Equal(t, "Open", ttsType.Method(0).Name)
+
+	sessionType := reflect.TypeOf((*TTSSession)(nil)).Elem()
+	var names []string
+	for i := 0; i < sessionType.NumMethod(); i++ {
+		names = append(names, sessionType.Method(i).Name)
+	}
+	require.ElementsMatch(t, []string{"Write", "Finish", "Close"}, names)
 }

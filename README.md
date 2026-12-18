@@ -65,7 +65,7 @@ pipeline := realtimify.NewPipeline(realtimify.Config{
 		Temperature:       0.6,
 	},
 	Tools:          setup.Tools, // function declarations from the client's setup frame
-	MaxClauseRunes: 200,         // fallback cut cap for runs without a sentence stop
+	MaxCaptionRunes: 200,        // caption delta cap; does NOT feed TTS
 })
 
 srv := &realtimify.Server{
@@ -82,7 +82,7 @@ srv := &realtimify.Server{
 |-------|-----------|------------------|
 | Speech to text | `ASR.Open(ctx, ASROptions, onPartial)` → `ASRSessionHandle` | language, sample rate |
 | Text generation | `TextLLM.Stream(ctx, LLMRequest, onText)` → `LLMResult` | model, system instruction, temperature, max tokens, tools |
-| Speech synthesis | `TTS.Speak(ctx, text, TTSOptions, onPCM)` | voice (音色), language, model, sample rate |
+| Speech synthesis | `TTS.Open(ctx, TTSOptions, onPCM)` → `TTSSession{Write, Finish, Close}` | voice (音色), language, model, sample rate, speech rate |
 
 Options are passed on **every call**, not baked into the provider, so one
 server can serve sessions in different languages or voices. Providers keep
@@ -110,19 +110,33 @@ A provider is ~20 lines. Speech synthesis, for example:
 ```go
 type MyTTS struct{ apiKey string }
 
-func (t *MyTTS) Speak(ctx context.Context, text string, opts realtimify.TTSOptions, onPCM func([]byte) error) error {
-	// ... synthesize text with opts.Voice / opts.Language / opts.SampleRate,
-	// calling onPCM for each fragment. Return ctx.Err() to stop on barge-in.
-	return nil
+func (t *MyTTS) Open(ctx context.Context, opts realtimify.TTSOptions, onPCM func([]byte) error) (realtimify.TTSSession, error) {
+	// Open ONE streaming synthesis session (e.g. the vendor's bidirectional
+	// WebSocket) and return a handle whose Write appends a text fragment to
+	// that same session, Finish flushes the remaining audio and waits for the
+	// last frame, and Close aborts it (barge-in).
+	return nil, nil
 }
 ```
 
+> **The pitfall this interface prevents:** never synthesize one request/session
+> per sentence or per clause. Every independent synthesis ends with
+> sentence-final intonation, so cutting an English sentence at a comma makes
+> the listener hear a full stop mid-sentence. Both BytePlus Seed Speech and
+> Volcengine expose a bidirectional streaming WebSocket that accepts a running
+> text stream and keeps prosody continuous across it (their docs explicitly say
+> not to add your own sentence splitting). The pipeline therefore writes the
+> raw LLM fragment stream into one session per reply; captions are still cut
+> into sentence-sized deltas separately. `TTS` intentionally has **no** one-shot
+> `Speak` method (a `SpeakText` helper exists only for non-streaming callers),
+> and tests pin one `Open` + multiple `Write`s + one `Finish` per reply.
+
 The turn loop is provider-agnostic:
 
-- the LLM stream is split at sentence stops (commas do not cut: each clause is
-  one TTS request ending in sentence-final intonation), and each clause is
-  spoken as soon as it completes — the first audio frame does not wait for the
-  whole reply;
+- the raw LLM stream is written into a single TTS session per reply (the vendor
+  segments sentences and keeps prosody continuous), so the first audio frame
+  does not wait for the whole reply; captions (`assistantTranscription`) are
+  emitted separately at sentence stops and never drive TTS;
 - a tool call is emitted as `toolCall` and **does not** complete the turn; the
   client's `toolResponse` resumes the same turn, and the call/response pair is
   replayed to the model as history. If the caller speaks before the client
@@ -168,7 +182,7 @@ go run ./cmd/voice-server \
 ```
 
 Every knob has a flag: `-voice` (音色), `-asr-language`, `-tts-language`,
-`-tts-model`, `-llm-model`, `-temperature`, `-max-tokens`, `-clause-runes`,
+`-tts-model`, `-llm-model`, `-temperature`, `-max-tokens`, `-caption-runes`,
 `-system`, and `-vad` (server-side utterance detection, on by default).
 None of them are logged; keys travel in headers only.
 

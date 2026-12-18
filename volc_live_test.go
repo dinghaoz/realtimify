@@ -36,7 +36,7 @@ func TestLiveVolcTTSBargeInThenSpeak(t *testing.T) {
 	defer func() { _ = tts.Close() }()
 
 	var first int
-	err := tts.Speak(context.Background(), "这是一句比较长的话，用来测试打断之后连接还能不能继续使用。",
+	err := SpeakText(context.Background(), tts, "这是一句比较长的话，用来测试打断之后连接还能不能继续使用。",
 		TTSOptions{SampleRate: 24000}, func(pcm []byte) error {
 			first += len(pcm)
 			if first > 20000 {
@@ -49,7 +49,7 @@ func TestLiveVolcTTSBargeInThenSpeak(t *testing.T) {
 	}
 
 	var next int
-	err = tts.Speak(context.Background(), "第二句话应该正常播放。", TTSOptions{SampleRate: 24000},
+	err = SpeakText(context.Background(), tts, "第二句话应该正常播放。", TTSOptions{SampleRate: 24000},
 		func(pcm []byte) error {
 			next += len(pcm)
 			return nil
@@ -66,7 +66,7 @@ func TestLiveVolcTTSBargeInThenSpeak(t *testing.T) {
 func TestLiveVolcASRRoundTrip(t *testing.T) {
 	tts := liveVolcTTS(t)
 	var pcm24 []byte
-	if err := tts.Speak(context.Background(), "你好，今天天气怎么样？", TTSOptions{SampleRate: 24000},
+	if err := SpeakText(context.Background(), tts, "你好，今天天气怎么样？", TTSOptions{SampleRate: 24000},
 		func(pcm []byte) error {
 			pcm24 = append(pcm24, pcm...)
 			return nil

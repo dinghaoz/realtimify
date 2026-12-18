@@ -125,7 +125,7 @@ func main() {
 			}
 		}
 		flusher, _ := w.(http.Flusher)
-		err := tts.Speak(r.Context(), req.Input, realtimify.TTSOptions{
+		err := realtimify.SpeakText(r.Context(), tts, req.Input, realtimify.TTSOptions{
 			Voice:      speaker,
 			Model:      model,
 			SampleRate: *sampleRate,

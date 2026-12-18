@@ -50,7 +50,7 @@ func liveConfig(t *testing.T) Config {
 			Temperature:       0.6,
 			MaxOutputTokens:   200,
 		},
-		MaxClauseRunes: 24,
+		MaxCaptionRunes: 24,
 	}
 }
 
@@ -75,7 +75,7 @@ func synthUserSpeech(t *testing.T, cfg Config) []byte {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	var pcm []byte
-	err := cfg.TTS.Speak(ctx, text, TTSOptions{Voice: liveVoice, SampleRate: 16000}, func(b []byte) error {
+	err := SpeakText(ctx, cfg.TTS, text, TTSOptions{Voice: liveVoice, SampleRate: 16000}, func(b []byte) error {
 		pcm = append(pcm, b...)
 		return nil
 	})
